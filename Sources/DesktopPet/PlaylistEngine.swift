@@ -21,11 +21,11 @@ final class PlaylistEngine {
 
     private weak var store: LibraryStore?
     private var timer: Timer?
+    private var timerSuspended = false
     private var recentIDs: [String] = []
 
     /// When true, stay on the last frame until `resumeAfterHold(playNext:)` is called.
     private var holdingAtEnd = false
-    private var pendingNextID: String?
     private var endingSoonFired = false
     private var oneShotState = OneShotPlaybackState()
     private var oneShotCompletionHandler: (() -> Void)?
@@ -62,9 +62,9 @@ final class PlaylistEngine {
     func restartTimer() {
         invalidateTimer()
         holdingAtEnd = false
-        pendingNextID = nil
         endingSoonFired = false
-        guard let store,
+        guard !timerSuspended,
+              let store,
               let id = currentClipID,
               let clip = store.clip(id: id),
               clip.frameCount > 0,
@@ -85,6 +85,16 @@ final class PlaylistEngine {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    func suspendTimer() {
+        timerSuspended = true
+        invalidateTimer()
+    }
+
+    func resumeTimer() {
+        timerSuspended = false
+        restartTimer()
+    }
+
     func playClip(id: String) {
         playClip(id: id, notifyingObservers: true)
     }
@@ -100,7 +110,6 @@ final class PlaylistEngine {
             return
         }
         holdingAtEnd = false
-        pendingNextID = nil
         currentClipID = id
         currentFrameIndex = 1
         remember(id)
@@ -112,7 +121,7 @@ final class PlaylistEngine {
     }
 
     /// Replaces an active clip-end hold with one cursor-interaction pass.
-    /// The hold's queued ordinary clip remains the preferred return target.
+    /// Reserve a compatible ordinary clip for the visible return.
     @discardableResult
     func playHeldCursorInteraction(
         id: String,
@@ -132,7 +141,7 @@ final class PlaylistEngine {
         let interval = 1.0 / clip.fps
         guard interval.isFinite, interval > 0 else { return false }
 
-        let preferredReturnID = pendingNextID
+        guard let preferredReturnID = pickNext(after: clip, store: store) else { return false }
         let requestRevision = advancePlaybackRevision()
         cancelOneShot(reason: .replacedByPlayback)
         guard PlaybackRevisionPolicy.shouldAccept(
@@ -142,7 +151,6 @@ final class PlaylistEngine {
             return false
         }
         holdingAtEnd = false
-        pendingNextID = nil
         endingSoonFired = false
         oneShotState.start(interactionID: id, preferredReturnID: preferredReturnID)
         oneShotCompletionHandler = completion
@@ -178,7 +186,6 @@ final class PlaylistEngine {
         currentClipID = nil
         currentFrameIndex = 1
         holdingAtEnd = false
-        pendingNextID = nil
         endingSoonFired = false
         NotificationCenter.default.post(name: .playbackDidChange, object: nil)
     }
@@ -206,20 +213,19 @@ final class PlaylistEngine {
         playOneShotResolution(resolution)
     }
 
-    /// Release a clip-end hold. If `playNext` is true, play the queued next clip (or loop).
-    func resumeAfterHold(playNext: Bool = true) {
+    /// Select against the current queue and the visibility at the point the hold is released.
+    func resumeAfterHold(playNext: Bool = true, whileHidden: Bool = false) {
         defer { onFrameChanged?() }
         guard holdingAtEnd else { return }
-        let next = pendingNextID
         holdingAtEnd = false
-        pendingNextID = nil
         guard playNext else {
             advancePlaybackRevision()
             currentFrameIndex = 1
             endingSoonFired = false
             return
         }
-        if let next {
+        if let store, let id = currentClipID, let clip = store.clip(id: id),
+           let next = pickNext(after: clip, store: store, whileHidden: whileHidden) {
             playClip(id: next)
         } else {
             advancePlaybackRevision()
@@ -266,6 +272,7 @@ final class PlaylistEngine {
             return
         }
 
+        notifyEndingSoonIfNeeded(clip: clip)
         let next = pickNext(after: clip, store: store)
         let shouldAdvance = clipFinishedHandler?(next) ?? true
         if shouldAdvance {
@@ -277,7 +284,6 @@ final class PlaylistEngine {
             }
         } else {
             holdingAtEnd = true
-            pendingNextID = next
         }
     }
 
@@ -294,9 +300,11 @@ final class PlaylistEngine {
     }
 
     private func completeOneShot() {
-        guard let resolution = oneShotState.finish(
-            availableOrdinaryIDs: store?.state.playableClips.map(\.id) ?? []
-        ) else {
+        guard let store, let currentClipID, let interaction = store.clip(id: currentClipID) else { return }
+        let compatible = store.state.playableClips.filter {
+            TransitionMatcher.matches(from: interaction, to: $0, threshold: store.state.autoLinkThreshold)
+        }
+        guard let resolution = oneShotState.finish(availableOrdinaryIDs: compatible.map(\.id)) else {
             return
         }
         let completion = oneShotCompletionHandler
@@ -344,43 +352,29 @@ final class PlaylistEngine {
         }
     }
 
-    private func pickNext(after clip: PetClip, store: LibraryStore) -> String? {
-        let clips = store.state.playableClips
-        guard !clips.isEmpty else { return nil }
-        if clips.count == 1 { return clip.id }
-
-        // If current clip left the queue, jump to queue start.
-        guard clips.contains(where: { $0.id == clip.id }) else {
-            return clips.first?.id
+    func pickNext(after clip: PetClip, store: LibraryStore, whileHidden: Bool = false) -> String? {
+        let queue = store.state.playableClips
+        // Rotate before filtering so sequential mode still starts after the current clip.
+        let start = queue.firstIndex { $0.id == clip.id }.map { $0 + 1 } ?? 0
+        let candidates = (queue[start...] + queue[..<start]).filter {
+            $0.id != clip.id && (whileHidden || TransitionMatcher.matches(
+                from: clip, to: $0, threshold: store.state.autoLinkThreshold
+            ))
         }
-
+        guard !candidates.isEmpty else { return nil }
         switch store.state.playbackMode {
         case .sequential:
-            guard let idx = clips.firstIndex(where: { $0.id == clip.id }) else {
-                return clips.first?.id
-            }
-            return clips[(idx + 1) % clips.count].id
-
+            return candidates.first?.id
         case .random:
-            let others = clips.map(\.id).filter { $0 != clip.id }
-            let pool = others.filter { !recentIDs.suffix(2).contains($0) }
-            return (pool.isEmpty ? others : pool).randomElement()
-
+            let fresh = candidates.filter { !recentIDs.suffix(2).contains($0.id) }
+            return (fresh.isEmpty ? candidates : fresh).randomElement()?.id
         case .graph:
-            let candidates = clip.nextClipIDs.filter { id in clips.contains(where: { $0.id == id }) }
-            if let pick = candidates.randomElement() {
-                return pick
+            let links = Set(clip.nextClipIDs)
+            if let linked = candidates.filter({ links.contains($0.id) }).randomElement() {
+                return linked.id
             }
-            var bestID: String?
-            var bestScore = -1.0
-            for other in clips where other.id != clip.id {
-                let score = TransitionMatcher.score(from: clip, to: other)
-                if score > bestScore {
-                    bestScore = score
-                    bestID = other.id
-                }
-            }
-            return bestID ?? clips.first(where: { $0.id != clip.id })?.id
+            return candidates.max { TransitionMatcher.score(from: clip, to: $0)
+                < TransitionMatcher.score(from: clip, to: $1) }?.id
         }
     }
 

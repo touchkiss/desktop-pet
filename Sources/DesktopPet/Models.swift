@@ -78,6 +78,8 @@ struct PetClip: Codable, Identifiable, Equatable, Hashable {
     var cursorPreySettings: CursorPreySettings?
     /// Per-clip scale for cat materials. Cursor prey ignores this value.
     var clipScale: Double
+    /// Per-clip calibration translation; old libraries default to zero.
+    var positionOffset: ClipPositionOffset
 
     var framesDirectoryName: String { id }
 
@@ -141,7 +143,7 @@ struct PetClip: Codable, Identifiable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, name, sourcePath, frameCount, fps, displayWidth, displayHeight
         case firstFingerprint, lastFingerprint, nextClipIDs, createdAt, playCount
-        case tags, cursorPreySettings, clipScale
+        case tags, cursorPreySettings, clipScale, positionOffset
     }
 
     init(
@@ -159,7 +161,8 @@ struct PetClip: Codable, Identifiable, Equatable, Hashable {
         playCount: Int = 0,
         tags: [String] = [],
         cursorPreySettings: CursorPreySettings? = nil,
-        clipScale: Double = PetClipPresentationPolicy.defaultClipScale
+        clipScale: Double = PetClipPresentationPolicy.defaultClipScale,
+        positionOffset: ClipPositionOffset = .zero
     ) {
         self.id = id
         self.name = name
@@ -176,6 +179,7 @@ struct PetClip: Codable, Identifiable, Equatable, Hashable {
         self.tags = tags
         self.cursorPreySettings = cursorPreySettings
         self.clipScale = PetClipPresentationPolicy.clampedClipScale(clipScale)
+        self.positionOffset = positionOffset
     }
 
     init(from decoder: Decoder) throws {
@@ -197,6 +201,7 @@ struct PetClip: Codable, Identifiable, Equatable, Hashable {
         clipScale = PetClipPresentationPolicy.resolvedClipScale(
             try c.decodeIfPresent(Double.self, forKey: .clipScale)
         )
+        positionOffset = try c.decodeIfPresent(ClipPositionOffset.self, forKey: .positionOffset) ?? .zero
     }
 }
 
@@ -218,6 +223,7 @@ struct LibraryState: Codable {
     var autoLinkEnabled: Bool
     /// If non-empty, playback only cycles through these clip IDs (in order for sequential).
     var activeQueue: [String]
+    var randomEffects = RandomTeleportEffects.all
     var teleportEnabled: Bool
     var teleportFrequency: Double
     var cursorNudgeEnabled: Bool
@@ -256,7 +262,7 @@ struct LibraryState: Codable {
         case manicIdleDelayStorage = "manicIdleDelay"
         case manicScale
         case autoLinkThreshold, autoLinkEnabled, activeQueue
-        case teleportEnabled, teleportFrequency, cursorNudgeEnabled, reminderMessages
+        case randomEffects, teleportEnabled, teleportFrequency, cursorNudgeEnabled, reminderMessages
     }
 
     init(
@@ -318,6 +324,7 @@ struct LibraryState: Codable {
         autoLinkThreshold = try c.decode(Double.self, forKey: .autoLinkThreshold)
         autoLinkEnabled = try c.decode(Bool.self, forKey: .autoLinkEnabled)
         activeQueue = try c.decodeIfPresent([String].self, forKey: .activeQueue) ?? []
+        randomEffects = try c.decodeIfPresent(RandomTeleportEffects.self, forKey: .randomEffects) ?? .all
         teleportEnabled = try c.decodeIfPresent(Bool.self, forKey: .teleportEnabled) ?? false
         teleportFrequency = try c.decodeIfPresent(Double.self, forKey: .teleportFrequency) ?? 0.5
         cursorNudgeEnabled = try c.decodeIfPresent(Bool.self, forKey: .cursorNudgeEnabled) ?? false

@@ -13,6 +13,10 @@ public final class IdleDisplaySleepLease {
         self.release = release
     }
 
+    public func update(preferred: Bool, locked: Bool) throws {
+        try setEnabled(preferred && !locked)
+    }
+
     public func setEnabled(_ enabled: Bool) throws {
         if enabled {
             guard assertionID == nil else { return }

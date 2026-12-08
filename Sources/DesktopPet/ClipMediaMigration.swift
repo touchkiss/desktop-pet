@@ -2,6 +2,23 @@ import Foundation
 
 /// Serial, resumable migration. No library metadata is rewritten.
 enum ClipMediaMigration {
+    static func isUpToDate(_ clip: PetClip, directory: URL? = nil) -> Bool {
+        let folder = directory ?? AppPaths.clipDirectory(id: clip.id)
+        let movie = folder.appendingPathComponent("animation.mov")
+        let receiptURL = movie.deletingPathExtension().appendingPathExtension("validated.json")
+        guard let data = try? Data(contentsOf: receiptURL),
+              let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
+              receipt.matches(movie: movie, clip: clip),
+              !requiresApertureRepair(clip, receipt: receipt),
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("frames").path)
+        else { return false }
+        return Set(entries) == ["00001.png", String(format: "%05d.png", clip.frameCount)]
+    }
+
+    private static func requiresApertureRepair(_ clip: PetClip, receipt: Receipt?) -> Bool {
+        (clip.displayHeight % 2 != 0 || clip.displayWidth % 2 != 0) && receipt?.codecVersion != AlphaVideoEncoder.codecVersion
+    }
+
     static func convert(_ clip: PetClip, keepBackup: Bool, directory: URL? = nil) throws {
         guard clip.frameCount > 0, clip.fps.isFinite, clip.fps > 0 else {
             throw ChromaKeyError.invalidVideo
@@ -15,7 +32,7 @@ enum ClipMediaMigration {
         let movie = frames.deletingLastPathComponent().appendingPathComponent("animation.mov")
         let receiptURL = movie.deletingPathExtension().appendingPathExtension("validated.json")
         let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(contentsOf: receiptURL))
-        let needsApertureRepair = (clip.displayHeight % 2 != 0 || clip.displayWidth % 2 != 0) && receipt?.codecVersion != AlphaVideoEncoder.codecVersion
+        let needsApertureRepair = requiresApertureRepair(clip, receipt: receipt)
         let movieIsUnchanged = !needsApertureRepair && receipt?.matches(movie: movie, clip: clip) == true
         if movieIsUnchanged && Set(existing) == names { return }
 
@@ -107,7 +124,7 @@ enum ClipMediaMigration {
 final class ClipMediaMigrationController {
     private var task: Task<Void, Never>?
     private(set) var isRunning = false
-    var onProgress: ((String) -> Void)?
+    var onProgress: ((String?) -> Void)?
     var onClipConverted: ((String) -> Void)?
 
     func start(clips: [PetClip]) {
@@ -115,9 +132,12 @@ final class ClipMediaMigrationController {
         isRunning = true
         task = Task { [weak self] in
             var failures: [String] = []
-            for (index, clip) in clips.enumerated() {
+            let pending = await Task.detached(priority: .utility) {
+                clips.filter { !ClipMediaMigration.isUpToDate($0) }
+            }.value
+            for (index, clip) in pending.enumerated() {
                 guard !Task.isCancelled else { break }
-                self?.onProgress?("素材升级 \(index + 1)/\(clips.count)：\(clip.name)")
+                self?.onProgress?("素材升级 \(index + 1)/\(pending.count)：\(clip.name)")
                 do {
                     try await Task.detached(priority: .utility) {
                         try ClipMediaMigration.convert(clip, keepBackup: true)
@@ -129,7 +149,7 @@ final class ClipMediaMigrationController {
             }
             self?.isRunning = false
             if failures.isEmpty {
-                self?.onProgress?("透明视频升级完成（\(clips.count) 个片段）")
+                self?.onProgress?(nil)
             } else {
                 let report = AppPaths.supportRoot.appendingPathComponent("media-migration-errors.txt")
                 try? failures.joined(separator: "\n").write(to: report, atomically: true, encoding: .utf8)

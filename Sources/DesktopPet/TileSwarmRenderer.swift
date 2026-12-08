@@ -246,29 +246,26 @@ final class TileSwarmRenderer {
         trail.add(trailChase, forKey: "chase")
         trail.strokeStart = 1
 
-        // Energy flashes covering shatter and reassembly.
-        func addFlash(at rect: CGRect, begin: CFTimeInterval, peak: Float, duration: CFTimeInterval) {
-            let flash = CALayer()
-            flash.frame = rect
-            flash.backgroundColor = NSColor.white.cgColor
-            let mask = CALayer()
-            mask.frame = CGRect(origin: .zero, size: rect.size)
-            mask.contents = snapshot
-            flash.mask = mask
-            flash.opacity = 0
-            root.addSublayer(flash)
+        // A brief flash marks the origin shattering. Keep the landing clear
+        // as the assembled tiles hand off to the next clip.
+        let flash = CALayer()
+        flash.frame = a
+        flash.backgroundColor = NSColor.white.cgColor
+        let mask = CALayer()
+        mask.frame = CGRect(origin: .zero, size: a.size)
+        mask.contents = snapshot
+        flash.mask = mask
+        flash.opacity = 0
+        root.addSublayer(flash)
 
-            let pulse = CAKeyframeAnimation(keyPath: "opacity")
-            pulse.values = [0, peak, 0]
-            pulse.keyTimes = [0, 0.4, 1]
-            pulse.beginTime = begin
-            pulse.duration = duration
-            pulse.fillMode = .both
-            pulse.isRemovedOnCompletion = false
-            flash.add(pulse, forKey: "o")
-        }
-        addFlash(at: a, begin: t0, peak: 0.65, duration: total * 0.18)
-        addFlash(at: b, begin: t0 + total * 0.78, peak: 0.55, duration: total * 0.2)
+        let pulse = CAKeyframeAnimation(keyPath: "opacity")
+        pulse.values = [0, 0.65, 0]
+        pulse.keyTimes = [0, 0.4, 1]
+        pulse.beginTime = t0
+        pulse.duration = total * 0.18
+        pulse.fillMode = .both
+        pulse.isRemovedOnCompletion = false
+        flash.add(pulse, forKey: "o")
 
         // Landing dust ring.
         let ring = CAShapeLayer()

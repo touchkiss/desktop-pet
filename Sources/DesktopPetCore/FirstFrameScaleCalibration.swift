@@ -5,6 +5,7 @@ import CoreGraphics
 public struct FirstFrameSilhouette: Sendable {
     public let displayArea: Double
     public let aspectRatio: Double
+    private let subjectBounds: CGRect
     private let mask: [Bool]
 
     public init?(alpha: [UInt8], width: Int, height: Int, displaySize: CGSize) {
@@ -51,6 +52,11 @@ public struct FirstFrameSilhouette: Sendable {
         let subjectHeight = maxY - minY + 1
         let pointWidth = displaySize.width / Double(width)
         let pointHeight = displaySize.height / Double(height)
+        // Alpha rows run top to bottom. Playback anchors the image at its bottom center.
+        subjectBounds = CGRect(x: Double(minX) * pointWidth - displaySize.width / 2,
+                               y: Double(height - maxY - 1) * pointHeight,
+                               width: Double(subjectWidth) * pointWidth,
+                               height: Double(subjectHeight) * pointHeight)
         displayArea = Double(largest.count) * pointWidth * pointHeight
         aspectRatio = Double(subjectWidth) * pointWidth / (Double(subjectHeight) * pointHeight)
         guard displayArea.isFinite, displayArea > 0, aspectRatio.isFinite else { return nil }
@@ -63,6 +69,17 @@ public struct FirstFrameSilhouette: Sendable {
             }
         }
         mask = normalized
+    }
+
+    public func alignment(to reference: Self, scale referenceScale: Double,
+                          offset referenceOffset: ClipPositionOffset) -> (scale: Double, offset: ClipPositionOffset)? {
+        let scale = referenceScale * reference.subjectBounds.height / subjectBounds.height
+        guard scale.isFinite, PetClipPresentationPolicy.clampedClipScale(scale) == scale else { return nil }
+        let x = referenceOffset.x + reference.subjectBounds.midX * referenceScale - subjectBounds.midX * scale
+        let y = referenceOffset.y + reference.subjectBounds.minY * referenceScale - subjectBounds.minY * scale
+        let offset = ClipPositionOffset(x: x, y: y)
+        guard offset.x == x, offset.y == y else { return nil }
+        return (scale, offset)
     }
 
     public func similarity(to other: FirstFrameSilhouette) -> Double {

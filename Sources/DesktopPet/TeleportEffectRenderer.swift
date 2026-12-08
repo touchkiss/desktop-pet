@@ -25,8 +25,10 @@ final class TeleportEffectRenderer {
     private weak var host: NSView?
     private let overlay = CALayer()
     private var completionWorkItem: DispatchWorkItem?
+    private var isVanishing = false
     private var bubbleDismissWorkItem: DispatchWorkItem?
-    private var particleStopWorkItem: DispatchWorkItem?
+    // Each completed ash phase leaves its emitter in its original screen-space window.
+    private var dustTails: [NSWindow: DispatchWorkItem] = [:]
     private var bubbleView: NSTextField?
     private var savedImage: NSImage?
     private var stagingLayer: CALayer?
@@ -53,6 +55,7 @@ final class TeleportEffectRenderer {
     /// Feed the freshest engine frame into every registered staging layer.
     func updateLiveFrame(_ image: NSImage) {
         guard !liveContentLayers.isEmpty else { return }
+        if savedImage != nil { savedImage = image }
         var proposedRect = CGRect(origin: .zero, size: image.size)
         guard let cg = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
             return
@@ -124,8 +127,11 @@ final class TeleportEffectRenderer {
         completionWorkItem = nil
         bubbleDismissWorkItem?.cancel()
         bubbleDismissWorkItem = nil
-        particleStopWorkItem?.cancel()
-        particleStopWorkItem = nil
+        for (window, retirement) in dustTails {
+            retirement.cancel()
+            window.orderOut(nil)
+        }
+        dustTails.removeAll()
         teardownStaging()
         setEffectPadding?(0)
         if let host {
@@ -151,7 +157,7 @@ final class TeleportEffectRenderer {
         towards direction: CGVector? = nil,
         completion: @escaping () -> Void
     ) {
-        prepare(onPet: onPet)
+        prepare(onPet: onPet, vanishing: true)
         switch style {
         case .particles: thanosAsh(vanish: true, onPet: onPet, direction: direction, completion: completion)
         case .beam: lightBeam(vanish: true, onPet: onPet, completion: completion)
@@ -174,7 +180,7 @@ final class TeleportEffectRenderer {
         towards direction: CGVector? = nil,
         completion: @escaping () -> Void
     ) {
-        prepare(onPet: onPet)
+        prepare(onPet: onPet, vanishing: false)
         switch style {
         case .particles: thanosAsh(vanish: false, onPet: onPet, direction: direction, completion: completion)
         case .beam: lightBeam(vanish: false, onPet: onPet, completion: completion)
@@ -282,7 +288,7 @@ final class TeleportEffectRenderer {
         }
 
         if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
+            addTileLandingImpact(rect: rect, duration: duration)
         }
 
         finish(after: duration, tail: 0.18, onPet: onPet, completion: completion)
@@ -380,8 +386,8 @@ final class TeleportEffectRenderer {
         petLayer.transform = vanish ? smearOut : CATransform3DIdentity
 
         let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = vanish ? [1, 1, 0] : [0, 1, 1]
-        fade.keyTimes = vanish ? [0, 0.6, 0.95] : [0, 0.3, 1]
+        fade.values = vanish ? [1, 1, 0, 0] : [0, 1, 1]
+        fade.keyTimes = vanish ? [0, 0.6, 0.95, 1] : [0, 0.3, 1]
         fade.beginTime = t0
         fade.duration = duration
         fade.fillMode = .both
@@ -433,10 +439,6 @@ final class TeleportEffectRenderer {
             chase.isRemovedOnCompletion = false
             line.add(chase, forKey: "chase")
             line.strokeStart = 1
-        }
-
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
         }
 
         finish(after: duration, tail: 0.15, onPet: onPet, completion: completion)
@@ -656,10 +658,6 @@ final class TeleportEffectRenderer {
             fringe.add(fringeOp, forKey: "o")
         }
 
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
-        }
-
         finish(after: duration, tail: 0.18, onPet: onPet, completion: completion)
     }
 
@@ -764,10 +762,6 @@ final class TeleportEffectRenderer {
         inkTint.isRemovedOnCompletion = false
         inkShell.add(inkTint, forKey: "o")
 
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
-        }
-
         finish(after: duration, tail: 0.2, onPet: onPet, completion: completion)
     }
 
@@ -857,10 +851,6 @@ final class TeleportEffectRenderer {
         petLayer.add(fade, forKey: "o")
         petLayer.opacity = vanish ? 0 : 1
 
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
-        }
-
         finish(after: duration, tail: 0.18, onPet: onPet, completion: completion)
     }
 
@@ -910,11 +900,10 @@ final class TeleportEffectRenderer {
 
     // MARK: - Prep / teardown
 
-    private func prepare(onPet: NSView) {
+    private func prepare(onPet: NSView, vanishing: Bool) {
+        isVanishing = vanishing
         completionWorkItem?.cancel()
         completionWorkItem = nil
-        particleStopWorkItem?.cancel()
-        particleStopWorkItem = nil
         teardownStaging()
         onPet.layer?.removeAllAnimations()
         onPet.layer?.mask = nil
@@ -922,12 +911,16 @@ final class TeleportEffectRenderer {
     }
 
     private func teardownStaging() {
+        let wasStaging = overlay.superlayer != nil
         stagingLayer?.removeFromSuperlayer()
         stagingLayer = nil
         liveContentLayers.removeAll()
-        setLiveImageSuppressed?(false)
         clearOverlay()
         overlay.removeFromSuperlayer()
+        if wasStaging {
+            setLiveImageSuppressed?(false)
+            host?.displayIfNeeded()
+        }
         closeCanvas()
     }
 
@@ -948,7 +941,6 @@ final class TeleportEffectRenderer {
         let hostView = NSView(frame: CGRect(origin: .zero, size: frame.size))
         hostView.wantsLayer = true
         win.contentView = hostView
-        win.orderFrontRegardless()
         return win
     }
 
@@ -967,14 +959,17 @@ final class TeleportEffectRenderer {
     private func finish(
         after duration: CFTimeInterval,
         tail: CFTimeInterval,
+        independentDustTail: CFTimeInterval = 0,
         onPet: NSView,
         completion: @escaping () -> Void
     ) {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            // Restore the live pet FIRST, close the canvas a tick later —
-            // the two overlap for one frame instead of leaving a gap.
-            self.setLiveImageSuppressed?(false)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            // Teardown restores the live frame and can synchronously draw it.
+            // On departure the original window must already be hidden at that point.
+            onPet.isHidden = self.isVanishing
             self.setEffectPadding?(0)
             onPet.layer?.mask = nil
             onPet.alphaValue = 1
@@ -984,11 +979,22 @@ final class TeleportEffectRenderer {
                 pet.image = saved
             }
             self.savedImage = nil
-            let canvasAtFinish = self.canvasWindow
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.canvasWindow === canvasAtFinish else { return }
+            self.completionWorkItem = nil
+            if independentDustTail > 0, let canvas = self.canvasWindow {
+                // The emitter is a sibling of the staging overlay. Leave it attached
+                // to this window so Core Animation keeps its existing particles.
+                self.canvasWindow = nil
+                self.teardownStaging()
+                let retire = DispatchWorkItem { [weak self] in
+                    canvas.orderOut(nil)
+                    self?.dustTails.removeValue(forKey: canvas)
+                }
+                self.dustTails[canvas] = retire
+                DispatchQueue.main.asyncAfter(deadline: .now() + independentDustTail, execute: retire)
+            } else {
                 self.teardownStaging()
             }
+            CATransaction.commit()
             completion()
         }
         completionWorkItem = work
@@ -1050,6 +1056,8 @@ final class TeleportEffectRenderer {
             finish(after: 0.05, tail: 0, onPet: onPet, completion: fallback)
             return
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         stagedPetRect = CGRect(
             x: petFrame.minX - canvasFrame.minX,
             y: petFrame.minY - canvasFrame.minY,
@@ -1063,12 +1071,12 @@ final class TeleportEffectRenderer {
         setLiveImageSuppressed?(true)
         onPet.alphaValue = 1
         body(snap.1)
+        CATransaction.commit()
+        canvas.orderFrontRegardless()
     }
 
-    /// Landing ambience for every appear: a flat dust ring rippling out at
-    /// the feet plus a tiny canvas shake — weight, for free. Dust adapts
-    /// to light/dark desktops.
-    private func addLandingAmbience(rect: CGRect, duration: CFTimeInterval) {
+    /// The bottom-up tile assembly lands with a small impact at its base.
+    private func addTileLandingImpact(rect: CGRect, duration: CFTimeInterval) {
         let begin = CACurrentMediaTime() + duration * 0.78
         let isDark = host?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let dustAlpha: CGFloat = isDark ? 0.6 : 0.45
@@ -1112,15 +1120,6 @@ final class TeleportEffectRenderer {
         ringOp.fillMode = .both
         ringOp.isRemovedOnCompletion = false
         ring.add(ringOp, forKey: "o")
-
-        let shake = CAKeyframeAnimation(keyPath: "transform.translation.y")
-        shake.values = [0, -2.5, 1.8, -0.8, 0]
-        shake.keyTimes = [0, 0.25, 0.55, 0.8, 1]
-        shake.beginTime = begin
-        shake.duration = 0.22
-        shake.fillMode = .both
-        shake.isRemovedOnCompletion = false
-        overlay.add(shake, forKey: "landShake")
     }
 
     /// White "energy shell": the cat's own alpha filled with light, staged
@@ -1180,7 +1179,7 @@ final class TeleportEffectRenderer {
         mote.alphaSpeed = -2.2
         mote.color = color.cgColor
         emitter.emitterCells = [mote]
-        overlay.addSublayer(emitter)
+        canvasWindow?.contentView?.layer?.addSublayer(emitter)
 
         let gate = CAKeyframeAnimation(keyPath: "birthRate")
         gate.values = [1, 0]
@@ -1443,7 +1442,7 @@ final class TeleportEffectRenderer {
         let startX = sweepRight ? rect.minX + 4 : rect.maxX - 4
         let endX = sweepRight ? rect.maxX - 4 : rect.minX + 4
         emitter.emitterPosition = CGPoint(x: startX, y: rect.midY)
-        overlay.addSublayer(emitter)
+        canvasWindow?.contentView?.layer?.addSublayer(emitter)
 
         let frontMove = CABasicAnimation(keyPath: "emitterPosition")
         frontMove.fromValue = CGPoint(x: startX, y: rect.midY)
@@ -1545,27 +1544,27 @@ final class TeleportEffectRenderer {
         edgeGlow.isRemovedOnCompletion = false
         edge.add(edgeGlow, forKey: "o")
 
-        // Follow-through: a soft settle once the body completes.
-        if !vanish {
-            let settle = CAKeyframeAnimation(keyPath: "transform.scale")
-            settle.values = [1.0, 1.0, 1.012, 1.0]
-            settle.keyTimes = [0, 0.82, 0.92, 1]
-            settle.duration = duration
-            settle.fillMode = .both
-            settle.isRemovedOnCompletion = false
-            petLayer.add(settle, forKey: "settle")
-        }
+        let tail: CFTimeInterval = 0.75
+        let emission = CAKeyframeAnimation(keyPath: "birthRate")
+        emission.values = [1, 1, 0.18, 0]
+        emission.keyTimes = [0, 0.62, 0.82, 1]
+        emission.duration = duration + tail * 0.4
+        emission.fillMode = .both
+        emission.isRemovedOnCompletion = false
+        emitter.birthRate = 0
+        emitter.add(emission, forKey: "ashEmission")
 
-        let stop = DispatchWorkItem { emitter.birthRate = 0 }
-        particleStopWorkItem = stop
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration * 0.72, execute: stop)
+        let fadeTail = CABasicAnimation(keyPath: "opacity")
+        fadeTail.fromValue = 1
+        fadeTail.toValue = 0
+        fadeTail.beginTime = CACurrentMediaTime() + duration
+        fadeTail.duration = tail
+        fadeTail.fillMode = .both
+        fadeTail.isRemovedOnCompletion = false
+        emitter.opacity = 0
+        emitter.add(fadeTail, forKey: "ashTail")
 
-        // Tail: flakes live 0.85·d and are born up to 0.72·d — let them settle.
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
-        }
-
-        finish(after: duration, tail: 0.75, onPet: onPet, completion: completion)
+        finish(after: duration, tail: 0, independentDustTail: tail, onPet: onPet, completion: completion)
     }
 
     // MARK: - CRT switch-off (beam)
@@ -1796,10 +1795,6 @@ final class TeleportEffectRenderer {
         dotOp.isRemovedOnCompletion = false
         dot.add(dotOp, forKey: "o")
 
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
-        }
-
         finish(after: duration, tail: 0.3, onPet: onPet, completion: completion)
     }
 
@@ -2001,10 +1996,6 @@ final class TeleportEffectRenderer {
         petLayer.transform = CATransform3DMakeScale(vanish ? 0.97 : 1.0, vanish ? 0.97 : 1.0, 1)
 
         // Tail covers the replicator ghosts finishing their delayed replay.
-        if !vanish {
-            addLandingAmbience(rect: rect, duration: duration)
-        }
-
         finish(after: duration, tail: 0.2, onPet: onPet, completion: completion)
     }
 }

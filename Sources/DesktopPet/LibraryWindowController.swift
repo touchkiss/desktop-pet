@@ -12,6 +12,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
 
     private let store: LibraryStore
     private let engine: PlaylistEngine
+    var changeVisibilityShortcut: ((VisibilityShortcut?) -> String?)?
 
     private let table = NSTableView()
     private let detail = DetailPanel()
@@ -24,8 +25,24 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         action: nil
     )
     private let playSelectedButton = NSButton(title: "按所选播放", target: nil, action: nil)
-    private let clearQueueButton = NSButton(title: "清除队列", target: nil, action: nil)
-    private let rebuildLinksButton = NSButton(title: "重算衔接", target: nil, action: nil)
+    private let clearQueueButton = NSMenuItem(title: "清除队列", action: nil, keyEquivalent: "")
+    private let rebuildLinksButton = NSMenuItem(title: "重算衔接", action: nil, keyEquivalent: "")
+    private let referencePopup = NSPopUpButton()
+    private let alignAllButton = NSButton(title: "一键对齐全部", target: nil, action: nil)
+    private let undoAlignmentButton = NSButton(title: "撤销对齐", target: nil, action: nil)
+    private let alignmentStatus = NSTextField(labelWithString: "")
+    private let referenceBar = NSStackView()
+    private let settingsWindow = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 420, height: 224),
+        styleMask: [.titled, .closable, .miniaturizable],
+        backing: .buffered, defer: true
+    )
+    private let defaults: UserDefaults
+    private static let referenceKey = "clipCalibration.referenceClipID"
+    private var globalReference: PetClip? {
+        guard let id = referencePopup.selectedItem?.representedObject as? String else { return nil }
+        return store.clip(id: id)
+    }
     private let modePopup = NSPopUpButton()
     private let scaleSlider = NSSlider()
     private let topToggle = NSButton(checkboxWithTitle: "置顶", target: nil, action: nil)
@@ -61,7 +78,8 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         visibleClips.map(\.id)
     }
 
-    init(store: LibraryStore, engine: PlaylistEngine) {
+    init(store: LibraryStore, engine: PlaylistEngine, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.store = store
         self.engine = engine
 
@@ -105,42 +123,30 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
     private func buildUI() {
         guard let content = window?.contentView else { return }
 
-        // Explicit top / middle / bottom regions — avoids NSStackView overlap.
         let toolbar = makeToolbar()
-        let settings = makeSettings()
         let body = makeBody()
-
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        settings.translatesAutoresizingMaskIntoConstraints = false
-        body.translatesAutoresizingMaskIntoConstraints = false
-
-        content.addSubview(toolbar)
-        content.addSubview(body)
-        content.addSubview(settings)
-
-        // Settings hug their content; body fills leftover space.
-        toolbar.setContentHuggingPriority(.required, for: .vertical)
-        toolbar.setContentCompressionResistancePriority(.required, for: .vertical)
-        settings.setContentHuggingPriority(.required, for: .vertical)
-        settings.setContentCompressionResistancePriority(.required, for: .vertical)
-        body.setContentHuggingPriority(.defaultLow, for: .vertical)
-        body.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-
+        configureReferenceBar()
+        let regions = NSStackView(views: [toolbar, referenceBar, body])
+        regions.orientation = .vertical
+        regions.spacing = 0
+        regions.alignment = .leading
+        regions.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(regions)
+        settingsWindow.title = "桌面宠物 · 全局设置"
+        settingsWindow.isReleasedWhenClosed = false
+        settingsWindow.tabbingMode = .disallowed
+        settingsWindow.contentView = makeSettings()
+        settingsWindow.center()
         NSLayoutConstraint.activate([
-            toolbar.topAnchor.constraint(equalTo: content.topAnchor),
-            toolbar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-
-            settings.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            settings.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            settings.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-
-            body.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
-            body.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            body.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            body.bottomAnchor.constraint(equalTo: settings.topAnchor),
-            body.heightAnchor.constraint(greaterThanOrEqualToConstant: 280)
+            regions.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            regions.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            regions.topAnchor.constraint(equalTo: content.topAnchor),
+            regions.bottomAnchor.constraint(equalTo: content.bottomAnchor)
         ])
+        for region in [toolbar, referenceBar, body] {
+            region.widthAnchor.constraint(equalTo: regions.widthAnchor).isActive = true
+        }
+        body.setContentHuggingPriority(.defaultLow, for: .vertical)
 
         progressOverlay.translatesAutoresizingMaskIntoConstraints = false
         progressOverlay.isHidden = true
@@ -165,40 +171,32 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
 
         let addBtn = NSButton(title: "添加视频…", target: self, action: #selector(addVideos))
         addBtn.bezelStyle = .rounded
-        let selectAllBtn = NSButton(title: "全选", target: self, action: #selector(selectAllClips))
-        selectAllBtn.bezelStyle = .rounded
-        let clearSelBtn = NSButton(title: "取消全选", target: self, action: #selector(clearSelection))
-        clearSelBtn.bezelStyle = .rounded
-        let upBtn = NSButton(title: "上移", target: self, action: #selector(moveSelectionUp))
-        upBtn.bezelStyle = .rounded
-        let downBtn = NSButton(title: "下移", target: self, action: #selector(moveSelectionDown))
-        downBtn.bezelStyle = .rounded
         playSelectedButton.target = self
         playSelectedButton.action = #selector(playSelectedQueue)
-        playSelectedButton.bezelStyle = .rounded
+        let more = NSPopUpButton(frame: .zero, pullsDown: true)
+        more.addItem(withTitle: "更多")
+        let menu = more.menu!
+        menu.autoenablesItems = false
+        for (title, action) in [("全选", #selector(selectAllClips)), ("取消全选", #selector(clearSelection)),
+                                ("上移", #selector(moveSelectionUp)), ("下移", #selector(moveSelectionDown)),
+                                ("导出 GIF…", #selector(exportSelectedClip)), ("删除…", #selector(deleteSelected))] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        menu.addItem(.separator())
         clearQueueButton.target = self
         clearQueueButton.action = #selector(clearPlayQueue)
-        clearQueueButton.bezelStyle = .rounded
-        let deleteBtn = NSButton(title: "删除", target: self, action: #selector(deleteSelected))
-        deleteBtn.bezelStyle = .rounded
         rebuildLinksButton.target = self
         rebuildLinksButton.action = #selector(rebuildLinks)
-        rebuildLinksButton.bezelStyle = .rounded
-        let exportBtn = NSButton(title: "导出 GIF…", target: self, action: #selector(exportSelectedClip))
-        exportBtn.bezelStyle = .rounded
+        menu.addItem(clearQueueButton)
+        menu.addItem(rebuildLinksButton)
+        let settings = NSButton(title: "设置", target: self, action: #selector(showSettings))
+        settings.toolTip = "全局设置"
         countLabel.font = .systemFont(ofSize: 12, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
-
         row.addArrangedSubview(addBtn)
-        row.addArrangedSubview(selectAllBtn)
-        row.addArrangedSubview(clearSelBtn)
-        row.addArrangedSubview(upBtn)
-        row.addArrangedSubview(downBtn)
         row.addArrangedSubview(playSelectedButton)
-        row.addArrangedSubview(clearQueueButton)
-        row.addArrangedSubview(deleteBtn)
-        row.addArrangedSubview(rebuildLinksButton)
-        row.addArrangedSubview(exportBtn)
+        row.addArrangedSubview(more)
+        row.addArrangedSubview(settings)
         row.addArrangedSubview(NSView())
         row.addArrangedSubview(countLabel)
         bar.addSubview(row)
@@ -220,6 +218,78 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         ])
         return bar
     }
+
+    @objc private func showSettings() {
+        if settingsWindow.isMiniaturized { settingsWindow.deminiaturize(nil) }
+        settingsWindow.makeKeyAndOrderFront(nil)
+    }
+
+    private func configureReferenceBar() {
+        referenceBar.orientation = .horizontal
+        referenceBar.spacing = 8
+        referenceBar.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+        referencePopup.target = self
+        referencePopup.action = #selector(changeGlobalReference)
+        referencePopup.setAccessibilityLabel("全局首帧参照")
+        referencePopup.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        alignAllButton.target = self
+        alignAllButton.action = #selector(alignAll)
+        undoAlignmentButton.target = self
+        undoAlignmentButton.action = #selector(undoAlignment)
+        alignmentStatus.font = .systemFont(ofSize: 11)
+        alignmentStatus.textColor = .secondaryLabelColor
+        alignmentStatus.lineBreakMode = .byTruncatingTail
+        alignmentStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for view in [NSTextField(labelWithString: "全局参照"), referencePopup, alignAllButton,
+                     undoAlignmentButton, alignmentStatus, NSView()] {
+            referenceBar.addArrangedSubview(view)
+        }
+    }
+
+    private func reloadReferences() {
+        let previous = defaults.string(forKey: Self.referenceKey)
+        let clips = store.state.clips.enumerated().filter { !$0.element.isCursorInteractionMaterial }
+        let items = clips.map { (id: $0.element.id, title: $0.element.displayTitle(indexInLibrary: $0.offset)) }
+        if !referencePopup.itemArray.elementsEqual(items, by: { item, clip in
+            item.representedObject as? String == clip.id && item.title == clip.title
+        }) {
+            referencePopup.removeAllItems()
+            for clip in items {
+                let item = NSMenuItem(title: clip.title, action: nil, keyEquivalent: "")
+                item.representedObject = clip.id
+                referencePopup.menu?.addItem(item)
+            }
+        }
+        if let index = clips.firstIndex(where: { $0.element.id == previous }) {
+            referencePopup.selectItem(at: index)
+        } else if !clips.isEmpty {
+            referencePopup.selectItem(at: 0)
+        }
+        if globalReference?.id != previous {
+            defaults.set(globalReference?.id, forKey: Self.referenceKey)
+            alignmentStatus.stringValue = ""
+        }
+        referenceBar.isHidden = selectedTab != .cats
+        updateReferenceControls()
+    }
+
+    private func updateReferenceControls() {
+        referencePopup.isEnabled = !batchCalibration.busy && referencePopup.numberOfItems > 0
+        alignAllButton.isEnabled = !batchCalibration.busy && referencePopup.numberOfItems > 1
+        undoAlignmentButton.isEnabled = !batchCalibration.busy && batchCalibration.canUndo
+    }
+
+    @objc private func changeGlobalReference() {
+        defaults.set(globalReference?.id, forKey: Self.referenceKey)
+        alignmentStatus.stringValue = ""
+        showSelectedDetail()
+    }
+
+    @objc private func alignAll() {
+        if let reference = globalReference { batchCalibration.align(reference: reference) }
+    }
+
+    @objc private func undoAlignment() { batchCalibration.undo() }
 
     private func makeBody() -> NSView {
         let body = NSView()
@@ -303,7 +373,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
                 clip: self.store.clip(id: clipID),
                 all: self.store.state.clips,
                 threshold: self.store.state.autoLinkThreshold,
-                globalScale: self.store.state.petScale
+                globalScale: self.store.state.petScale, reference: self.globalReference
             )
         }
         detail.onRename = { [weak self] clipID, newName in
@@ -331,16 +401,36 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
             self.store.setClipScale(clipID: clipID, scale: scale)
             NotificationCenter.default.post(name: .petPresentationDidChange, object: nil)
         }
-        detail.onBatchCalibration = { [weak self] reference in
-            guard let self, let window = self.window else { return }
-            self.batchCalibration.preview(reference: reference, for: window)
+        detail.onAlignment = { [weak self] id, scale, offset in
+            guard let self else { return }
+            if let error = self.store.setClipAlignment(clipID: id, scale: scale, offset: offset) {
+                self.store.consumeLastError(ifMatching: error)
+                let alert = NSAlert()
+                alert.messageText = "保存对齐失败"
+                alert.informativeText = error
+                if let window = self.window { alert.beginSheetModal(for: window) }
+                return
+            }
+            self.showSelectedDetail()
+            NotificationCenter.default.post(name: .petPresentationDidChange, object: nil)
         }
-        detail.onUndoBatchCalibration = { [weak self] in
-            guard let self, let window = self.window else { return }
-            self.batchCalibration.undo(for: window)
+        detail.onPositionOffsetChanged = { [weak self] clipID, offset in
+            guard let self else { return }
+            if let error = self.store.setClipPositionOffset(clipID: clipID, offset: offset) {
+                self.store.consumeLastError(ifMatching: error)
+                self.reload(preservingSelection: true)
+                let alert = NSAlert()
+                alert.messageText = "保存位置失败"
+                alert.informativeText = error
+                if let window = self.window { alert.beginSheetModal(for: window) }
+                return
+            }
+            NotificationCenter.default.post(name: .petPresentationDidChange, object: nil)
         }
-        batchCalibration.onStateChanged = { [weak self] busy, canUndo in
-            self?.detail.setBatchState(busy: busy, canUndo: canUndo)
+        batchCalibration.onStatus = { [weak self] status in
+            self?.alignmentStatus.stringValue = status
+            self?.alignmentStatus.toolTip = status
+            self?.updateReferenceControls()
         }
         batchCalibration.onChanged = { [weak self] in
             NotificationCenter.default.post(name: .petPresentationDidChange, object: nil)
@@ -372,24 +462,6 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
     }
 
     private func makeSettings() -> NSView {
-        let wrap = NSView()
-        wrap.wantsLayer = true
-        wrap.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-
-        let line = NSBox()
-        line.boxType = .separator
-        line.translatesAutoresizingMaskIntoConstraints = false
-        wrap.addSubview(line)
-
-        let col = NSStackView()
-        col.orientation = .vertical
-        col.alignment = .leading
-        col.spacing = 8
-        col.translatesAutoresizingMaskIntoConstraints = false
-
-        let row1 = NSStackView()
-        row1.orientation = .horizontal
-        row1.spacing = 12
         let modeLabel = NSTextField(labelWithString: "播放模式")
         modePopup.removeAllItems()
         for mode in PlaybackMode.allCases {
@@ -404,20 +476,10 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         clickToggle.action = #selector(windowFlagsChanged)
         launchAtLoginToggle.target = self
         launchAtLoginToggle.action = #selector(launchAtLoginChanged)
-        row1.addArrangedSubview(modeLabel)
-        row1.addArrangedSubview(modePopup)
-        row1.addArrangedSubview(topToggle)
-        row1.addArrangedSubview(clickToggle)
-        row1.addArrangedSubview(launchAtLoginToggle)
         minimizeAfterLaunchToggle.target = self
         minimizeAfterLaunchToggle.action = #selector(minimizeAfterLaunchChanged)
         minimizeAfterLaunchToggle.toolTip = "下次启动时不显示片段库，可从菜单栏重新打开。"
-        row1.addArrangedSubview(minimizeAfterLaunchToggle)
-        row1.addArrangedSubview(NSView())
 
-        let row2 = NSStackView()
-        row2.orientation = .horizontal
-        row2.spacing = 12
         let scaleLabel = NSTextField(labelWithString: "大小")
         scaleSlider.minValue = 0.4
         scaleSlider.maxValue = 2.2
@@ -434,16 +496,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         thresholdSlider.target = self
         thresholdSlider.action = #selector(thresholdChanged)
         thresholdSlider.widthAnchor.constraint(equalToConstant: 140).isActive = true
-        row2.addArrangedSubview(scaleLabel)
-        row2.addArrangedSubview(scaleSlider)
-        row2.addArrangedSubview(autoLinkToggle)
-        row2.addArrangedSubview(thrLabel)
-        row2.addArrangedSubview(thresholdSlider)
-        row2.addArrangedSubview(NSView())
 
-        let row3 = NSStackView()
-        row3.orientation = .horizontal
-        row3.spacing = 12
         let freqLabel = NSTextField(labelWithString: "片段末概率")
         teleportFrequencySlider.minValue = 0
         teleportFrequencySlider.maxValue = 1
@@ -460,16 +513,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         editRemindersButton.target = self
         editRemindersButton.action = #selector(editReminderMessages)
         editRemindersButton.bezelStyle = .rounded
-        row3.addArrangedSubview(teleportToggle)
-        row3.addArrangedSubview(freqLabel)
-        row3.addArrangedSubview(teleportFrequencySlider)
-        row3.addArrangedSubview(cursorNudgeToggle)
-        row3.addArrangedSubview(editRemindersButton)
-        row3.addArrangedSubview(NSView())
 
-        let row4 = NSStackView()
-        row4.orientation = .horizontal
-        row4.spacing = 12
         preventIdleDisplaySleepToggle.target = self
         preventIdleDisplaySleepToggle.action = #selector(idlePresentationSettingsChanged)
         let idleDelayLabel = NSTextField(labelWithString: "空闲后放大")
@@ -499,38 +543,57 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         manicScaleSlider.widthAnchor.constraint(equalToConstant: 140).isActive = true
         manicScaleValueLabel.alignment = .right
         manicScaleValueLabel.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        row4.addArrangedSubview(preventIdleDisplaySleepToggle)
-        row4.addArrangedSubview(idleDelayLabel)
-        row4.addArrangedSubview(manicIdleDelayPopup)
-        row4.addArrangedSubview(manicScaleLabel)
-        row4.addArrangedSubview(manicScaleSlider)
-        row4.addArrangedSubview(manicScaleValueLabel)
-        row4.addArrangedSubview(NSView())
 
         let launchHint = NSTextField(wrappingLabelWithString: "「开机启动」会在登录时自动打开桌面宠物。若提示需要批准，请到 系统设置 → 通用 → 登录项 中允许。")
         launchHint.textColor = .secondaryLabelColor
         launchHint.font = .systemFont(ofSize: 11)
-        launchHint.preferredMaxLayoutWidth = 820
+        launchHint.preferredMaxLayoutWidth = 300
 
-        col.addArrangedSubview(row1)
-        col.addArrangedSubview(row2)
-        col.addArrangedSubview(row3)
-        col.addArrangedSubview(row4)
-        col.addArrangedSubview(launchHint)
-        wrap.addSubview(col)
-
+        let wrap = NSView(frame: settingsWindow.contentLayoutRect)
+        let tabs = NSTabView()
+        tabs.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(tabs)
         NSLayoutConstraint.activate([
-            line.topAnchor.constraint(equalTo: wrap.topAnchor),
-            line.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
-            line.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
-
-            col.topAnchor.constraint(equalTo: line.bottomAnchor, constant: 10),
-            col.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 12),
-            col.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -12),
-            col.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -10),
-
-            wrap.heightAnchor.constraint(equalToConstant: 184)
+            tabs.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 12),
+            tabs.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -12),
+            tabs.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 12),
+            tabs.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -12)
         ])
+
+        func row(_ controls: NSView...) -> NSStackView {
+            let stack = NSStackView(views: controls)
+            stack.spacing = 12
+            return stack
+        }
+
+        func addTab(_ title: String, rows: [NSView]) {
+            let page = NSView()
+            let column = NSStackView(views: rows)
+            column.orientation = .vertical
+            column.alignment = .leading
+            column.spacing = 10
+            column.translatesAutoresizingMaskIntoConstraints = false
+            page.addSubview(column)
+            NSLayoutConstraint.activate([
+                column.topAnchor.constraint(equalTo: page.topAnchor, constant: 12),
+                column.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 14),
+                column.trailingAnchor.constraint(lessThanOrEqualTo: page.trailingAnchor, constant: -14)
+            ])
+            let item = NSTabViewItem(identifier: title)
+            item.label = title
+            item.view = page
+            tabs.addTabViewItem(item)
+        }
+
+        let shortcutButton = NSButton(title: "显隐快捷键…", target: self, action: #selector(editVisibilityShortcut))
+        let effectsButton = NSButton(title: "选择特效…", target: self, action: #selector(editRandomEffects))
+        addTab("播放", rows: [row(modeLabel, modePopup), autoLinkToggle, row(thrLabel, thresholdSlider)])
+        addTab("窗口", rows: [row(scaleLabel, scaleSlider), row(topToggle, clickToggle), shortcutButton])
+        addTab("互动", rows: [row(teleportToggle, effectsButton), row(freqLabel, teleportFrequencySlider),
+                            row(cursorNudgeToggle, editRemindersButton)])
+        addTab("空闲", rows: [preventIdleDisplaySleepToggle, row(idleDelayLabel, manicIdleDelayPopup),
+                            row(manicScaleLabel, manicScaleSlider, manicScaleValueLabel)])
+        addTab("启动", rows: [launchAtLoginToggle, minimizeAfterLaunchToggle, launchHint])
         return wrap
     }
 
@@ -566,6 +629,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         suppressSelectionSideEffects = false
 
         tabControl.selectedSegment = selectedTab.rawValue
+        reloadReferences()
         let isCatTab = selectedTab == .cats
         playSelectedButton.isEnabled = isCatTab
         clearQueueButton.isEnabled = isCatTab
@@ -651,6 +715,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         if selectedTab != clip.libraryTab {
             selectedTab = clip.libraryTab
             tabControl.selectedSegment = selectedTab.rawValue
+            reloadReferences()
             table.reloadData()
         }
         guard let idx = visibleClips.firstIndex(where: { $0.id == id }) else { return }
@@ -675,7 +740,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
                 clip: selected.first,
                 all: store.state.clips,
                 threshold: store.state.autoLinkThreshold,
-                globalScale: store.state.petScale
+                globalScale: store.state.petScale, reference: globalReference
             )
         }
     }
@@ -1083,8 +1148,8 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         let alert = NSAlert()
         alert.messageText = item.title
         alert.informativeText = item.message
-        if let window, window.isVisible {
-            alert.beginSheetModal(for: window) { [weak self] _ in
+        if let parent = settingsWindow.isVisible ? settingsWindow : window, parent.isVisible {
+            alert.beginSheetModal(for: parent) { [weak self] _ in
                 self?.activeSettingsError = nil
                 self?.presentNextSettingsError()
             }
@@ -1113,6 +1178,25 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         showSelectedDetail()
     }
 
+    @objc private func editVisibilityShortcut() {
+        guard let changeVisibilityShortcut else { return }
+        PetPreferenceSheets.editShortcut(in: settingsWindow, current: VisibilityShortcut.load()) { [weak self] shortcut in
+            if let error = changeVisibilityShortcut(shortcut) {
+                self?.enqueueSettingsError(title: "快捷键设置失败", message: error)
+            }
+        }
+    }
+
+    @objc private func editRandomEffects() {
+        PetPreferenceSheets.editEffects(in: settingsWindow, current: store.state.randomEffects) { [weak self] effects in
+            guard let self else { return }
+            if let error = self.store.setRandomEffects(effects) {
+                self.store.consumeLastError(ifMatching: error)
+                self.enqueueSettingsError(title: "特效设置保存失败", message: error)
+            }
+        }
+    }
+
     @objc private func teleportSettingsChanged() {
         store.update {
             $0.teleportEnabled = teleportToggle.state == .on
@@ -1126,7 +1210,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
     }
 
     @objc private func editReminderMessages() {
-        guard let parent = window else { return }
+        let parent = settingsWindow
         let alert = NSAlert()
         alert.messageText = "提醒文案"
         alert.informativeText = "每行一条，保存后随机抽取。"
@@ -1367,8 +1451,8 @@ final class ThumbnailCacheBox {
 
 @MainActor
 final class DetailPanel: NSView, NSTextFieldDelegate {
-    var onBatchCalibration: ((PetClip) -> Void)?
-    var onUndoBatchCalibration: (() -> Void)?
+    var onAlignment: ((String, Double, ClipPositionOffset) -> Void)?
+    var onPositionOffsetChanged: ((String, ClipPositionOffset) -> Void)?
     var onToggleNext: ((String, String, Bool) -> Void)?
     var onRename: ((String, String) -> Void)?
     var onToggleTag: ((String, String) -> Void)?
@@ -1393,8 +1477,8 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        calibration.onBatchCalibration = { [weak self] reference in self?.onBatchCalibration?(reference) }
-        calibration.onUndoBatchCalibration = { [weak self] in self?.onUndoBatchCalibration?() }
+        calibration.onAlignment = { [weak self] id, scale, offset in self?.onAlignment?(id, scale, offset) }
+        calibration.onPositionOffsetChanged = { [weak self] id, offset in self?.onPositionOffsetChanged?(id, offset) }
         wantsLayer = true
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
@@ -1435,7 +1519,8 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(clip: PetClip?, all: [PetClip], threshold: Double, globalScale: Double) {
+    func show(clip: PetClip?, all: [PetClip], threshold: Double, globalScale: Double, reference: PetClip?) {
+        let restoreCalibrationFocus = clip?.id == shownClipID && calibration.hasKeyboardFocus
         // Keep scroll position when refreshing the same clip's link toggles.
         let keepScroll = (clip?.id != nil && clip?.id == shownClipID)
         let oldOrigin = scroll.contentView.bounds.origin
@@ -1457,8 +1542,9 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
             return
         }
 
-        appendClipDetail(clip: clip, all: all, threshold: threshold)
+        appendClipDetail(clip: clip, all: all, threshold: threshold, reference: reference)
         restoreScroll(keepScroll: keepScroll, oldOrigin: oldOrigin)
+        if restoreCalibrationFocus { calibration.focusCanvas() }
     }
 
     func showMultiple(selected: [PetClip], queue: [String]) {
@@ -1497,10 +1583,6 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
         cursorPreyPreview.stop(releasingVideo: true)
     }
 
-    func setBatchState(busy: Bool, canUndo: Bool) {
-        calibration.setBatchState(busy: busy, canUndo: canUndo)
-    }
-
     private func clearStack() {
         stopPreviews()
         clipScaleSlider = nil
@@ -1523,7 +1605,7 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
         }
     }
 
-    private func appendClipDetail(clip: PetClip, all: [PetClip], threshold: Double) {
+    private func appendClipDetail(clip: PetClip, all: [PetClip], threshold: Double, reference: PetClip?) {
         let index = all.firstIndex(where: { $0.id == clip.id }) ?? 0
         let title = NSTextField(labelWithString: clip.displayTitle(indexInLibrary: index))
         title.font = .boldSystemFont(ofSize: 16)
@@ -1580,7 +1662,7 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
             appendClipScaleEditor(clip: clip)
             stack.addArrangedSubview(calibration)
             calibrationWidthConstraint.isActive = true
-            calibration.configure(clip: clip, all: all, globalScale: globalScale)
+            calibration.configure(clip: clip, reference: reference, globalScale: globalScale, threshold: threshold)
         }
 
         // Ordinary clips retain the existing full-motion preview. Prey clips

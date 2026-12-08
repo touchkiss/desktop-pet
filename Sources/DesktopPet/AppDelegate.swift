@@ -25,9 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var teleportController: TeleportController?
     private var libraryWindow: LibraryWindowController?
     private var hotKey: GlobalHotKey?
-    private let pomodoro = PomodoroController()
-    private let downloadsWatcher = DownloadsWatcher()
-    private var sniffMenuItem: NSMenuItem?
+    private var visibilityHotKey: GlobalHotKey?
+    private var visibilityShortcut = VisibilityShortcut.load()
+    private let visibilityMenuItem = NSMenuItem()
     private var importProgressTimer: Timer?
     private var lastRendered: (String?, Int) = (nil, -1)
     private var wasImporting = false
@@ -39,6 +39,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let powerMonitor = PlaybackPowerMonitor.shared
         engine.playbackIsSuspended = { powerMonitor.isSuspended }
+        powerMonitor.changes.addObserver(self, selector: #selector(screenLockChanged),
+                                         name: PlaybackPowerMonitor.lockDidChange, object: powerMonitor)
+        powerMonitor.changes.addObserver(self, selector: #selector(playbackPowerChanged),
+                                         name: PlaybackPowerMonitor.didChange, object: powerMonitor)
         engine.attach(store: store)
 
         let pet = PetWindowController(store: store, engine: engine)
@@ -58,21 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyCode: UInt32(kVK_ANSI_C),
             carbonModifiers: UInt32(controlKey | optionKey)
         ) { [weak self] in
-            self?.teleportController?.summonToCursor()
+            self?.summonPet()
         }
-        pomodoro.onPhaseEnd = { [weak self] _, message in
-            self?.teleportController?.summonToCursor(message: message)
-        }
-        downloadsWatcher.onNewFile = { [weak self] name in
-            self?.teleportController?.summonToCursor(message: "有新文件：\(name)")
-        }
-        if UserDefaults.standard.object(forKey: "sniffDownloads") == nil {
-            UserDefaults.standard.set(true, forKey: "sniffDownloads")
-        }
-        if UserDefaults.standard.bool(forKey: "sniffDownloads") {
-            downloadsWatcher.start()
-        }
-
+        if let visibilityShortcut { visibilityHotKey = registerVisibilityShortcut(visibilityShortcut) }
         setupStatusItem()
         if !UserDefaults.standard.bool(forKey: "minimizeWindowAfterLaunch") {
             openLibrary()
@@ -80,14 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         synchronizeIdleDisplaySleep()
         updateIdlePresentation()
 
-        idlePresentationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.updateIdlePresentation()
-            }
-        }
-        if let idlePresentationTimer {
-            RunLoop.main.add(idlePresentationTimer, forMode: .common)
-        }
+        startMaintenanceTimers()
 
         engine.onFrameChanged = { [weak self] in
             // Keep rendering outside engine mutations: a failed frame can change playback.
@@ -96,16 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         syncPetFrame()
-
-        importProgressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollImportProgress()
-            }
-        }
-        importProgressTimer?.tolerance = 0.05
-        if let importProgressTimer {
-            RunLoop.main.add(importProgressTimer, forMode: .common)
-        }
 
         NotificationCenter.default.addObserver(
             forName: .libraryDidChange,
@@ -127,7 +102,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         mediaMigration.onProgress = { [weak self] message in
-            self?.migrationMenuItem?.title = message
+            if let message { self?.migrationMenuItem?.title = message }
+            self?.migrationMenuItem?.isHidden = message == nil
         }
         mediaMigration.onClipConverted = { [weak self] id in
             guard let self else { return }
@@ -140,6 +116,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if let id = store.state.playableClips.first?.id {
             engine.playClip(id: id)
         }
+    }
+
+    private func startMaintenanceTimers() {
+        guard !PlaybackPowerMonitor.shared.isLocked else { return }
+        idlePresentationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateIdlePresentation()
+            }
+        }
+        if let idlePresentationTimer {
+            RunLoop.main.add(idlePresentationTimer, forMode: .common)
+        }
+
+        importProgressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollImportProgress()
+            }
+        }
+        importProgressTimer?.tolerance = 0.05
+        if let importProgressTimer {
+            RunLoop.main.add(importProgressTimer, forMode: .common)
+        }
+
     }
 
     private func bootstrapSampleIfNeeded() {
@@ -170,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func pollImportProgress() {
+        guard !PlaybackPowerMonitor.shared.isLocked else { return }
         let importing = store.importProgress != nil
         if importing {
             libraryWindow?.tickImportProgress()
@@ -221,7 +221,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func synchronizeIdleDisplaySleep() {
         guard !isRecoveringDisplaySleepSetting else { return }
         do {
-            try idleDisplaySleepController.setEnabled(store.state.preventIdleDisplaySleep)
+            try idleDisplaySleepController.update(preferred: store.state.preventIdleDisplaySleep,
+                                                  locked: PlaybackPowerMonitor.shared.isLocked)
         } catch {
             isRecoveringDisplaySleepSetting = true
             let previousLastError = store.lastError
@@ -238,7 +239,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func screenLockChanged() {
+        let locked = PlaybackPowerMonitor.shared.isLocked
+        synchronizeIdleDisplaySleep()
+        if locked {
+            idlePresentationTimer?.invalidate()
+            idlePresentationTimer = nil
+            importProgressTimer?.invalidate()
+            importProgressTimer = nil
+            teleportController?.stop()
+            petWindow?.stopFling()
+            engine.suspendTimer()
+        } else {
+            teleportController?.start()
+            startMaintenanceTimers()
+            pollImportProgress()
+            updateIdlePresentation(forceRefresh: true)
+        }
+    }
+
+    @objc private func playbackPowerChanged() {
+        if PlaybackPowerMonitor.shared.isSuspended {
+            engine.suspendTimer()
+        } else {
+            engine.resumeTimer()
+        }
+    }
+
     private func updateIdlePresentation(forceRefresh: Bool = false) {
+        guard !PlaybackPowerMonitor.shared.isLocked else { return }
         let rawIdle = HIDIdleTimeQuery.secondsSinceAnyInput { eventTypeRawValue in
             guard let eventType = CGEventType(rawValue: eventTypeRawValue) else { return 0 }
             return CGEventSource.secondsSinceLastEventType(
@@ -275,23 +304,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "打开片段库", action: #selector(openLibrary), keyEquivalent: "l"))
-        menu.addItem(NSMenuItem(title: "显示/隐藏宠物", action: #selector(togglePet), keyEquivalent: "p"))
+        visibilityMenuItem.action = #selector(togglePet)
+        visibilityMenuItem.target = self
+        visibilityMenuItem.keyEquivalent = "p"
+        updateVisibilityMenuTitle()
+        menu.addItem(visibilityMenuItem)
 
         // Effect tuning: trigger any teleport style on demand, no dice.
         let previewMenu = NSMenu()
-        let styleItems: [(String, TeleportEffectStyle)] = [
-            ("化灰", .particles),
-            ("老电视", .beam),
-            ("闪现", .blink),
-            ("像素块", .pixel),
-            ("拉丝", .smear),
-            ("扫描线", .scanline),
-            ("墨滴", .ink),
-            ("显影", .develop),
-            ("像素洪流", .swarm)
-        ]
-        for (title, style) in styleItems {
-            let styleItem = NSMenuItem(title: title, action: #selector(previewTeleport(_:)), keyEquivalent: "")
+        for style in TeleportEffectStyle.allCases {
+            let styleItem = NSMenuItem(title: style.title, action: #selector(previewTeleport(_:)), keyEquivalent: "")
             styleItem.target = self
             styleItem.representedObject = style.rawValue
             previewMenu.addItem(styleItem)
@@ -307,25 +329,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         summonItem.target = self
         menu.addItem(summonItem)
 
-        let pomodoroMenu = NSMenu()
-        let startPomo = NSMenuItem(title: "开始（专注 25 分钟 + 休息 5 分钟）", action: #selector(startPomodoro), keyEquivalent: "")
-        startPomo.target = self
-        pomodoroMenu.addItem(startPomo)
-        let stopPomo = NSMenuItem(title: "停止", action: #selector(stopPomodoro), keyEquivalent: "")
-        stopPomo.target = self
-        pomodoroMenu.addItem(stopPomo)
-        let pomodoroRoot = NSMenuItem(title: "番茄钟", action: nil, keyEquivalent: "")
-        menu.addItem(pomodoroRoot)
-        menu.setSubmenu(pomodoroMenu, for: pomodoroRoot)
-
-        let sniff = NSMenuItem(title: "下载嗅探", action: #selector(toggleSniffer), keyEquivalent: "")
-        sniff.target = self
-        sniff.state = UserDefaults.standard.bool(forKey: "sniffDownloads") ? .on : .off
-        menu.addItem(sniff)
-        sniffMenuItem = sniff
-
         menu.addItem(.separator())
         let migration = NSMenuItem(title: "升级旧片段为透明视频", action: #selector(retryMediaMigration), keyEquivalent: "")
+        migration.isHidden = true
         migration.target = self
         migrationMenuItem = migration
         menu.addItem(migration)
@@ -352,28 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func summonPet() {
         teleportController?.summonToCursor()
-    }
-
-    @objc private func startPomodoro() {
-        pomodoro.start()
-        teleportController?.showBubble("番茄钟开始，专注 25 分钟")
-    }
-
-    @objc private func stopPomodoro() {
-        guard pomodoro.isRunning else { return }
-        pomodoro.stop()
-        teleportController?.showBubble("番茄钟已停止")
-    }
-
-    @objc private func toggleSniffer() {
-        let enabled = !UserDefaults.standard.bool(forKey: "sniffDownloads")
-        UserDefaults.standard.set(enabled, forKey: "sniffDownloads")
-        sniffMenuItem?.state = enabled ? .on : .off
-        if enabled {
-            downloadsWatcher.start()
-        } else {
-            downloadsWatcher.stop()
-        }
+        updateVisibilityMenuTitle()
     }
 
     @objc func openLibrary() {
@@ -384,11 +369,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let wc = LibraryWindowController(store: store, engine: engine)
+        wc.changeVisibilityShortcut = { [weak self] shortcut in
+            self?.changeVisibilityShortcut(shortcut)
+        }
         libraryWindow = wc
         wc.showWindow(nil)
         wc.reload()
         wc.window?.center()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func registerVisibilityShortcut(_ shortcut: VisibilityShortcut) -> GlobalHotKey? {
+        GlobalHotKey(keyCode: shortcut.keyCode, carbonModifiers: shortcut.modifiers, exclusive: true) { [weak self] in
+            self?.togglePet()
+        }
+    }
+
+    private func changeVisibilityShortcut(_ shortcut: VisibilityShortcut?) -> String? {
+        if let shortcut {
+            guard shortcut.isValid else { return "请选择至少一个修饰键，并避开召唤快捷键 ⌃⌥C。" }
+            if shortcut == visibilityShortcut, visibilityHotKey != nil { return nil }
+            guard let binding = registerVisibilityShortcut(shortcut) else {
+                return "系统无法注册 \(shortcut.title)，请换一组快捷键。"
+            }
+            visibilityHotKey = binding
+        } else {
+            visibilityHotKey = nil
+        }
+        visibilityShortcut = shortcut
+        VisibilityShortcut.save(shortcut)
+        updateVisibilityMenuTitle()
+        return nil
+    }
+
+    private func updateVisibilityMenuTitle() {
+        var title = petWindow?.window?.isVisible == true ? "隐藏宠物" : "显示宠物"
+        if let shortcut = visibilityShortcut {
+            title += visibilityHotKey == nil ? "（\(shortcut.title) 未注册）" : "（\(shortcut.title)）"
+        }
+        visibilityMenuItem.title = title
     }
 
     @objc func togglePet() {
@@ -400,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.orderFront(nil)
             teleportController?.setPetVisible(true)
         }
+        updateVisibilityMenuTitle()
     }
 
     @objc private func retryMediaMigration() {

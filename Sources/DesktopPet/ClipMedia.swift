@@ -31,10 +31,17 @@ enum ClipMedia {
     }
 }
 
-/// One native video decoder per visible surface; no per-frame conversion to NSImage.
+/// The desktop surface can retain its last visible player layer during a clip change.
 @MainActor
 final class AlphaVideoPlayback: NSObject {
-    let layer = AVPlayerLayer()
+    let surface = CALayer()
+    private(set) var layer = AVPlayerLayer()
+    private var outgoingLayer: AVPlayerLayer?
+    private var outgoingTailID: String?
+    private var previousFrameCount = 0
+    var endpointsMatch: ((String, String) -> Bool)?
+    private var readinessObservation: NSKeyValueObservation?
+    private let holdsFrameBetweenClips: Bool
     private var player: AVPlayer?
     private let powerMonitor: PlaybackPowerMonitor
     private let playerFactory: () -> AVPlayer
@@ -65,10 +72,12 @@ final class AlphaVideoPlayback: NSObject {
     }
 
     init(movieURLForID: @escaping (String) -> URL = { ClipMedia.movieURL(id: $0) },
+         holdsFrameBetweenClips: Bool = false,
          powerMonitor: PlaybackPowerMonitor? = nil,
          playerFactory: @escaping () -> AVPlayer = { AVPlayer() },
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          maximumPlayerAge: TimeInterval = 30 * 60) {
+        self.holdsFrameBetweenClips = holdsFrameBetweenClips
         self.movieURLForID = movieURLForID
         let powerMonitor = powerMonitor ?? .shared
         self.powerMonitor = powerMonitor
@@ -76,8 +85,7 @@ final class AlphaVideoPlayback: NSObject {
         self.uptime = uptime
         self.maximumPlayerAge = maximumPlayerAge
         super.init()
-        layer.videoGravity = .resize
-        layer.backgroundColor = NSColor.clear.cgColor
+        surface.addSublayer(layer)
         powerMonitor.changes.addObserver(self, selector: #selector(powerChanged),
                                         name: PlaybackPowerMonitor.didChange, object: powerMonitor)
     }
@@ -91,7 +99,8 @@ final class AlphaVideoPlayback: NSObject {
 
     @discardableResult
     func display(id: String, frame: Int, frameCount: Int, fps: Double,
-                 playing: Bool = true, in host: NSView, rect: CGRect, preserveAspect: Bool = false, aspectRatio: CGFloat? = nil) -> Bool {
+                 playing: Bool = true, in host: NSView, rect: CGRect, preserveAspect: Bool = false, aspectRatio: CGFloat? = nil,
+                 windowOriginChange: CGPoint = .zero) -> Bool {
         let changed = self.id != id
         let url = changed ? movieURLForID(id) : (currentMovieURL ?? movieURLForID(id))
         guard (!changed && currentMovieURL != nil || FileManager.default.fileExists(atPath: url.path)),
@@ -100,22 +109,44 @@ final class AlphaVideoPlayback: NSObject {
             return false
         }
         host.wantsLayer = true
-        if layer.superlayer !== host.layer { host.layer?.addSublayer(layer) }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if surface.superlayer !== host.layer { host.layer?.addSublayer(surface) }
+        let wrapped = frame < previousFrame
+        let renew = (changed || wrapped) && uptime() - playerCreatedAt >= maximumPlayerAge
+        if changed, host.isHiddenOrHasHiddenAncestor, outgoingLayer != nil {
+            discardOutgoingLayer()
+            layer.removeAnimation(forKey: "clipFade")
+            layer.opacity = 1
+        }
+        if holdsFrameBetweenClips, !host.isHiddenOrHasHiddenAncestor,
+           changed || (playing && wrapped) || renew, player != nil,
+           layer.isReadyForDisplay || outgoingLayer != nil {
+            retainVisibleLayer(nextID: id, startsAtFirstFrame: frame == 1)
+        }
+        let previousSurfaceOrigin = surface.frame.origin
         if preserveAspect, let aspectRatio, aspectRatio.isFinite, aspectRatio > 0 {
             let width = min(rect.width, rect.height * aspectRatio)
             let height = width / aspectRatio
             layer.videoGravity = .resize
-            layer.frame = CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2,
+            surface.frame = CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2,
                                  width: width, height: height)
         } else {
             layer.videoGravity = preserveAspect ? .resizeAspect : .resize
-            layer.frame = rect
+            surface.frame = rect
+        }
+        layer.frame = surface.bounds
+        if let outgoingLayer {
+            // Keep the held image at its own calibrated size and desktop position.
+            outgoingLayer.frame = outgoingLayer.frame.offsetBy(
+                dx: previousSurfaceOrigin.x - surface.frame.minX - windowOriginChange.x,
+                dy: previousSurfaceOrigin.y - surface.frame.minY - windowOriginChange.y
+            )
         }
         CATransaction.commit()
+        previousFrameCount = frameCount
         shouldPlay = playing && frame < frameCount
-        let wrapped = frame < previousFrame
         let time = Double(max(0, frame - 1)) / fps
         let needsSeek = changed || wrapped || (!playing && frame != previousFrame)
             || (frame == frameCount && previousFrame != frameCount)
@@ -127,9 +158,9 @@ final class AlphaVideoPlayback: NSObject {
             previousFrame = frame
             return true
         }
-        let renew = player == nil || ((changed || wrapped) && uptime() - playerCreatedAt >= maximumPlayerAge)
-        if renew { releasePlayer() }
-        if changed || player == nil {
+        if renew, player != nil { releasePlayer() }
+        let install = changed || player == nil
+        if install {
             installItem(url: url)
         }
         guard let player else { return false }
@@ -137,7 +168,7 @@ final class AlphaVideoPlayback: NSObject {
             stop()
             return false
         }
-        if needsSeek || renew {
+        if needsSeek || install {
             seek(to: time)
         } else if !shouldPlay {
             player.pause()
@@ -146,6 +177,89 @@ final class AlphaVideoPlayback: NSObject {
         }
         previousFrame = frame
         return true
+    }
+
+    private func retainVisibleLayer(nextID: String, startsAtFirstFrame: Bool) {
+        readinessObservation = nil
+        player?.pause()
+        player?.currentItem?.cancelPendingSeeks()
+        removeOutput()
+        if let outgoingLayer, layer.animation(forKey: "clipFade") != nil {
+            // A rapid skip can interrupt a dissolve. Keep its more visible frame.
+            let oldOpacity = outgoingLayer.presentation()?.opacity ?? 1
+            let newOpacity = layer.presentation()?.opacity ?? 0
+            if newOpacity >= oldOpacity { discardOutgoingLayer() }
+        }
+        if outgoingLayer == nil {
+            outgoingLayer = layer
+            outgoingTailID = previousFrame == previousFrameCount ? id : nil
+        } else {
+            layer.removeFromSuperlayer()
+            layer.player = nil
+        }
+        outgoingLayer?.removeAnimation(forKey: "clipFade")
+        outgoingLayer?.opacity = 1
+        player = nil
+
+        let crossfade = startsAtFirstFrame && outgoingTailID.map { endpointsMatch?($0, nextID) == true } == true
+        let incoming = AVPlayerLayer()
+        incoming.opacity = 0
+        surface.addSublayer(incoming)
+        layer = incoming
+        readinessObservation = incoming.observe(\.isReadyForDisplay, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.layer === observed, observed.isReadyForDisplay else { return }
+                if crossfade {
+                    self.beginCrossfade(to: observed)
+                } else {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.discardOutgoingLayer()
+                    observed.opacity = 1
+                    CATransaction.commit()
+                }
+            }
+        }
+    }
+
+    private func beginCrossfade(to incoming: AVPlayerLayer) {
+        guard let outgoingLayer, incoming.opacity == 0 else { return }
+        readinessObservation = nil
+        let duration = min(0.30, max(0.12, 6 / fps))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [weak self, weak incoming, weak outgoingLayer] in
+            Task { @MainActor in
+                guard let self, self.layer === incoming, self.outgoingLayer === outgoingLayer else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.discardOutgoingLayer()
+                CATransaction.commit()
+            }
+        }
+        // Sum premultiplied colors and alpha. Source-over would modulate the
+        // outgoing edge a second time, even when both frames are identical.
+        incoming.compositingFilter = CIFilter(name: "CIAdditionCompositing")
+        for target in [outgoingLayer, incoming] {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            let end: Float = target === incoming ? 1 : 0
+            fade.fromValue = 1 - end
+            fade.toValue = end
+            fade.duration = duration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            target.opacity = end
+            target.add(fade, forKey: "clipFade")
+        }
+        CATransaction.commit()
+    }
+
+    private func discardOutgoingLayer() {
+        layer.compositingFilter = nil
+        readinessObservation = nil
+        outgoingLayer?.removeFromSuperlayer()
+        outgoingLayer?.player = nil
+        outgoingLayer = nil
+        outgoingTailID = nil
     }
 
     private func removeOutput() {
@@ -192,6 +306,9 @@ final class AlphaVideoPlayback: NSObject {
     }
 
     private func releasePlayer() {
+        layer.removeAnimation(forKey: "clipFade")
+        discardOutgoingLayer()
+        layer.opacity = 1
         generation += 1
         isSeeking = false
         player?.pause()
@@ -244,7 +361,7 @@ final class AlphaVideoPlayback: NSObject {
     func stop() {
         shouldPlay = false
         releasePlayer()
-        layer.removeFromSuperlayer()
+        surface.removeFromSuperlayer()
         id = nil
         currentMovieURL = nil
         previousFrame = 0

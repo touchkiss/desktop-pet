@@ -13,4 +13,14 @@ final class PlaybackSuspensionStateTests: XCTestCase {
         XCTAssertFalse(state.isSuspended)
         XCTAssertFalse(state.setSleeping(false, reason: .display))
     }
+    func testUnlockWaitsForDisplayWakeBeforeResuming() {
+        var state = PlaybackSuspensionState()
+        XCTAssertTrue(state.setSleeping(true, reason: .locked))
+        XCTAssertFalse(state.setSleeping(true, reason: .display))
+        XCTAssertFalse(state.setSleeping(false, reason: .locked))
+        XCTAssertTrue(state.isSuspended)
+        XCTAssertTrue(state.setSleeping(false, reason: .display))
+        XCTAssertFalse(state.isSuspended)
+    }
+
 }

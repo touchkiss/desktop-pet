@@ -19,9 +19,9 @@ final class TeleportController {
         }
     }
 
-    private enum LandingPresentation {
-        case effect
-        case swarm
+    private enum LandingPresentation: Equatable {
+        case effect(TeleportEffectStyle)
+        case immediate
     }
 
     private let store: LibraryStore
@@ -30,15 +30,14 @@ final class TeleportController {
     private let effects: TeleportEffectRenderer
     private let cursorPreyOverlay = CursorPreyOverlayController()
 
+    private var tripProvenance: TripProvenance?
     private var phase: Phase = .idle
     private var hiddenWork: DispatchWorkItem?
     private var petOrderedVisible = true
     private var originMovedThisTrip = false
     private var pendingMode: TeleportLandingMode = .corner
-    /// Vanish and appear styles are independent draws — any combination,
-    /// with a bridge only spanning move-style pairs.
-    private var vanishStyle: TeleportEffectStyle = .blink
-    private var appearStyle: TeleportEffectStyle = .blink
+    private var vanishStyle: TeleportEffectStyle?
+    private var appearStyle: TeleportEffectStyle?
     /// Trip geometry, resolved up-front so vanish / streak / appear all share
     /// one consistent direction.
     private var pendingDestination: CGPoint?
@@ -117,7 +116,7 @@ final class TeleportController {
                 cleanupCursorInteraction(restorePlayback: false)
             }
         }
-        guard store.state.teleportEnabled, petOrderedVisible else {
+        guard petOrderedVisible, store.state.teleportEnabled || tripProvenance == .explicit else {
             cancelInFlight(reschedule: false)
             pet.restorePetPresentation()
             return
@@ -159,37 +158,40 @@ final class TeleportController {
 
     private func beginTrip() {
         guard store.state.teleportEnabled else { return }
-        let pair = TeleportMath.resolveStylePair(
-            vanishDraw: TeleportMath.pickStyle(unitRandom: Double.random(in: 0...1)),
-            appearDraw: TeleportMath.pickStyle(unitRandom: Double.random(in: 0...1))
+        let pair = store.state.randomEffects.pair(
+            vanishRoll: Double.random(in: 0...1), appearRoll: Double.random(in: 0...1)
         )
-        startTrip(vanish: pair.vanish, appear: pair.appear, provenance: .autonomous)
+        startTrip(vanish: pair?.vanish, appear: pair?.appear, provenance: .autonomous)
     }
 
-    /// Debug / tuning entry: run a full trip immediately, bypassing the
-    /// dice and the enabled toggle. A chosen style is used for BOTH ends
-    /// (predictable for tuning); nil draws both ends independently.
+    /// A chosen preview style plays at both ends. Random previews use the full pool.
     func previewTrip(style: TeleportEffectStyle?) {
         if let style {
             startTrip(vanish: style, appear: style, provenance: .explicit)
         } else {
-            let pair = TeleportMath.resolveStylePair(
-                vanishDraw: TeleportMath.pickStyle(unitRandom: Double.random(in: 0...1)),
-                appearDraw: TeleportMath.pickStyle(unitRandom: Double.random(in: 0...1))
+            let pair = RandomTeleportEffects.all.pair(
+                vanishRoll: Double.random(in: 0...1), appearRoll: Double.random(in: 0...1)
             )
-            startTrip(vanish: pair.vanish, appear: pair.appear, provenance: .explicit)
+            startTrip(vanish: pair?.vanish, appear: pair?.appear, provenance: .explicit)
         }
     }
 
-    /// Full teleport chain that lands near the cursor (hotkey, pomodoro,
-    /// download sniffer), optionally with a specific arrival bubble.
+    /// Full teleport chain that lands near the cursor, optionally with an arrival bubble.
     func summonToCursor(message: String? = nil) {
+        let wasHidden = !petOrderedVisible || pet.window?.isVisible != true
+        if phase != .idle || cursorInteraction.phase != .idle {
+            cancelInFlight(reschedule: false)
+        }
+        pet.stopFling()
+        petOrderedVisible = true
+        if wasHidden { pet.setPetHiddenForTeleport(true) }
+        pet.window?.orderFrontRegardless()
         let pair = TeleportMath.resolveStylePair(
             vanishDraw: TeleportMath.pickStyle(unitRandom: Double.random(in: 0...1)),
             appearDraw: TeleportMath.pickStyle(unitRandom: Double.random(in: 0...1))
         )
         startTrip(
-            vanish: pair.vanish,
+            vanish: wasHidden ? nil : pair.vanish,
             appear: pair.appear,
             provenance: .explicit,
             landing: .cursorNudge,
@@ -203,8 +205,8 @@ final class TeleportController {
     }
 
     private func startTrip(
-        vanish: TeleportEffectStyle,
-        appear: TeleportEffectStyle,
+        vanish: TeleportEffectStyle?,
+        appear: TeleportEffectStyle?,
         provenance: TripProvenance,
         landing: TeleportLandingMode? = nil,
         arrivalMessage message: String? = nil
@@ -219,6 +221,7 @@ final class TeleportController {
             return
         }
         // The trip owns window geometry until finishTrip / cancel.
+        tripProvenance = provenance
         pet.beginTeleportGeometryFreeze()
         vanishStyle = vanish
         appearStyle = appear
@@ -251,11 +254,14 @@ final class TeleportController {
         travelDirection = CGVector(dx: dx / length, dy: dy / length)
         travelSpan = max(frame.width, frame.height)
         // Which bridge (if any) spans the hidden gap for this pair.
-        middleThisTrip = TeleportMath.pickTravelMiddle(
-            vanishStyle: vanish,
-            appearStyle: appear,
-            unitRandom: Double.random(in: 0...1)
-        )
+        phase = .vanishing
+        guard let vanish, let appear else {
+            middleThisTrip = .none
+            enterHidden()
+            return
+        }
+        let effectsPool = provenance.isAutonomous ? store.state.randomEffects : .all
+        middleThisTrip = effectsPool.middle(vanish: vanish, appear: appear, roll: Double.random(in: 0...1))
 
         // 像素洪流 is one integrated journey — a dedicated renderer carries
         // the whole trip; no separate vanish / bridge / appear stages.
@@ -264,9 +270,8 @@ final class TeleportController {
             return
         }
 
-        phase = .vanishing
         effects.playVanish(
-            style: vanishStyle,
+            style: vanish,
             onPet: pet.effectHost,
             towards: travelDirection
         ) { [weak self] in
@@ -284,7 +289,8 @@ final class TeleportController {
             originMovedThisTrip = true
         }
 
-        let pause = TeleportMath.hiddenDuration(frequency: store.state.teleportFrequency)
+        let isSummon = tripProvenance == .explicit && pendingMode == .cursorNudge
+        let pause = isSummon ? 0 : TeleportMath.hiddenDuration(frequency: store.state.teleportFrequency)
         if middleThisTrip != .none {
             // The bridge occupies the tail of the hidden pause: silence
             // first, then it flies and its arrival triggers the appear.
@@ -304,10 +310,9 @@ final class TeleportController {
 
     private func beginSwarmTrip() {
         guard let snapshot = pet.petSnapshot(), let destination = pendingDestination else {
-            cancelInFlight(reschedule: false)
+            enterHidden()
             return
         }
-        phase = .vanishing
         let fromRect = pet.currentPetFrame()
         let toRect = CGRect(origin: destination, size: fromRect.size)
         pet.setPetHiddenForTeleport(true)
@@ -315,12 +320,12 @@ final class TeleportController {
         swarm.play(fromRect: fromRect, toRect: toRect, snapshot: snapshot) { [weak self] in
             guard let self, self.phase == .vanishing else { return }
             self.phase = .appearing
-            self.prepareLandingPresentation(.swarm)
+            self.prepareLandingPresentation(.immediate)
         }
     }
 
     private func launchMiddle() {
-        guard phase == .hidden else { return }
+        guard phase == .hidden, let vanishStyle else { return }
         streak.play(
             from: travelFrom,
             to: travelTo,
@@ -352,6 +357,12 @@ final class TeleportController {
                ) {
                 return nudge
             }
+            if tripProvenance == .explicit, let screen {
+                return TeleportMath.clampOrigin(
+                    CGPoint(x: cursor.x - size.width / 2, y: cursor.y - size.height / 2),
+                    petSize: size, visibleFrame: screen.visibleFrame
+                )
+            }
             pendingMode = .corner
         }
 
@@ -368,7 +379,7 @@ final class TeleportController {
     private func beginAppear() {
         guard phase == .hidden else { return }
         phase = .appearing
-        prepareLandingPresentation(.effect)
+        prepareLandingPresentation(appearStyle.map(LandingPresentation.effect) ?? .immediate)
     }
 
     /// Shared arrival ordering for classic effects and the integrated swarm:
@@ -377,7 +388,7 @@ final class TeleportController {
         guard phase == .appearing else { return }
         let interactionStarted = startPendingCursorInteraction()
         if !interactionStarted {
-            releaseEngineHold()
+            releaseEngineHold(whileHidden: tripProvenance?.isAutonomous == true && pet.effectHost.isHidden)
         }
         pet.refreshFrame()
 
@@ -385,12 +396,12 @@ final class TeleportController {
         // presented before even a single-frame clip can complete. Preserve
         // the classic path's existing settling delay only for its ordinary
         // non-interactive fallback; swarm has always handed off immediately.
-        if interactionStarted || presentation == .swarm {
+        if interactionStarted || presentation == .immediate {
             presentLanding(presentation)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                self?.presentLanding(presentation)
-            }
+            let work = DispatchWorkItem { [weak self] in self?.presentLanding(presentation) }
+            hiddenWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
     }
 
@@ -402,7 +413,7 @@ final class TeleportController {
         // this rect, so no tick-ordering can shift it later.
         placeLandingFrame()
         switch presentation {
-        case .effect:
+        case .effect(let appearStyle):
             pet.effectHost.alphaValue = 0
             pet.setPetHiddenForTeleport(false)
             effects.playAppear(
@@ -412,7 +423,7 @@ final class TeleportController {
             ) { [weak self] in
                 self?.finishTrip()
             }
-        case .swarm:
+        case .immediate:
             pet.effectHost.alphaValue = 1
             pet.setPetHiddenForTeleport(false)
             finishTrip()
@@ -638,6 +649,7 @@ final class TeleportController {
         arrivalMessage = nil
         suppressReminderThisTrip = false
         phase = .idle
+        tripProvenance = nil
         pet.endTeleportGeometryFreeze()
         releaseEngineHold()
     }
@@ -651,6 +663,7 @@ final class TeleportController {
         cleanupCursorInteraction(restorePlayback: true)
         pet.restorePetPresentation()
         phase = .idle
+        tripProvenance = nil
         originMovedThisTrip = false
         pendingDestination = nil
         arrivalMessage = nil
@@ -660,9 +673,9 @@ final class TeleportController {
         _ = reschedule // clip-end driven; next opportunity is the next clip finish
     }
 
-    private func releaseEngineHold() {
+    private func releaseEngineHold(whileHidden: Bool = false) {
         guard holdingEngine else { return }
         holdingEngine = false
-        engine.resumeAfterHold(playNext: true)
+        engine.resumeAfterHold(whileHidden: whileHidden)
     }
 }

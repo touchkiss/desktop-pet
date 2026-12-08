@@ -4,12 +4,30 @@ import ImageIO
 import DesktopPetCore
 
 enum FirstFrameCalibrationAnalyzer {
-    struct Entry: Sendable {
-        let id: String
-        let name: String
-        let originalScale: Double
-        let suggestedScale: Double?
-        let note: String
+    struct Alignment: Equatable, Sendable {
+        let scale: Double
+        let offset: ClipPositionOffset
+
+        init(clip: PetClip) {
+            scale = clip.clipScale
+            offset = clip.positionOffset
+        }
+
+        init(scale: Double, offset: ClipPositionOffset) {
+            self.scale = scale
+            self.offset = offset
+        }
+    }
+
+    struct Batch: Sendable {
+        var changes: [String: Alignment] = [:]
+        var unchanged = 0
+        var skipped = 0
+    }
+
+    static func matches(_ target: PetClip, reference: PetClip, threshold: Double) -> Bool {
+        target.id != reference.id && !target.isCursorInteractionMaterial && !reference.isCursorInteractionMaterial
+            && FrameFingerprint.similarity(target.firstFingerprint, reference.firstFingerprint) >= threshold
     }
 
     enum AnalysisError: LocalizedError {
@@ -51,18 +69,27 @@ enum FirstFrameCalibrationAnalyzer {
         return result
     }
 
-    static func analyze(reference: PetClip, clips: [PetClip]) throws -> [Entry] {
-        let referenceShape = try silhouette(for: reference)
-        return clips.filter { $0.libraryTab == .cats && $0.id != reference.id }.map { clip in
-            do {
-                let shape = try silhouette(for: clip)
-                let suggestion = FirstFrameScaleCalibration.suggestion(reference: referenceShape, referenceScale: reference.clipScale, target: shape)
-                return Entry(id: clip.id, name: clip.name, originalScale: clip.clipScale,
-                             suggestedScale: suggestion.scale, note: suggestion.issue?.rawValue ?? "首帧轮廓匹配")
-            } catch {
-                return Entry(id: clip.id, name: clip.name, originalScale: clip.clipScale,
-                             suggestedScale: nil, note: error.localizedDescription)
+    static func alignment(for target: PetClip, reference: PetClip, shape: FirstFrameSilhouette) throws -> Alignment? {
+        let targetShape = try silhouette(for: target)
+        return targetShape.alignment(to: shape, scale: reference.clipScale, offset: reference.positionOffset)
+            .map { Alignment(scale: $0.scale, offset: $0.offset) }
+    }
+
+    static func analyze(reference: PetClip, clips: [PetClip], threshold: Double) throws -> Batch {
+        let shape = try silhouette(for: reference)
+        var batch = Batch()
+        for clip in clips where clip.id != reference.id {
+            guard matches(clip, reference: reference, threshold: threshold),
+                  let result = try? alignment(for: clip, reference: reference, shape: shape) else {
+                batch.skipped += 1
+                continue
+            }
+            if Alignment(clip: clip) == result {
+                batch.unchanged += 1
+            } else {
+                batch.changes[clip.id] = result
             }
         }
+        return batch
     }
 }

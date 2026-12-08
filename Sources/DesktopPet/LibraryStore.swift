@@ -142,6 +142,16 @@ final class LibraryStore {
         return save()
     }
 
+    func setRandomEffects(_ effects: RandomTeleportEffects) -> String? {
+        let previous = state.randomEffects
+        state.randomEffects = effects
+        if let error = save() {
+            state.randomEffects = previous
+            return error
+        }
+        return nil
+    }
+
     func consumeLastError(ifMatching error: String) {
         guard lastError == error else { return }
         lastError = nil
@@ -415,20 +425,48 @@ final class LibraryStore {
         }
     }
 
+    @discardableResult
+    func setClipPositionOffset(clipID: String, offset: ClipPositionOffset) -> String? {
+        guard let index = state.clips.firstIndex(where: { $0.id == clipID && $0.libraryTab == .cats }) else { return nil }
+        let previous = state.clips[index].positionOffset
+        state.clips[index].positionOffset = offset
+        if let error = save() {
+            state.clips[index].positionOffset = previous
+            return error
+        }
+        return nil
+    }
+
+    func setClipAlignment(clipID: String, scale: Double, offset: ClipPositionOffset) -> String? {
+        guard let index = state.clips.firstIndex(where: { $0.id == clipID && $0.libraryTab == .cats }) else {
+            return "片段已移除或变更。"
+        }
+        let previous = state.clips[index]
+        state.clips[index].clipScale = scale
+        state.clips[index].positionOffset = offset
+        if let error = save() {
+            state.clips[index] = previous
+            return error
+        }
+        return nil
+    }
+
     /// Applies one batch atomically and refuses stale previews; playback counters may change.
     @discardableResult
-    func applyClipScales(_ scales: [String: Double], expected: [PetClip]) -> String? {
+    func applyClipAlignments(_ alignments: [String: FirstFrameCalibrationAnalyzer.Alignment], expected: [PetClip]) -> String? {
         let expectedByID = Dictionary(uniqueKeysWithValues: expected.map { ($0.id, $0) })
         for snapshot in expected {
             guard let live = clip(id: snapshot.id), live.libraryTab == .cats,
-                  live.clipScale == snapshot.clipScale,
+                  live.clipScale == snapshot.clipScale, live.positionOffset == snapshot.positionOffset,
+                  !live.isCursorInteractionMaterial, live.firstFingerprint == snapshot.firstFingerprint,
                   live.displayWidth == snapshot.displayWidth, live.displayHeight == snapshot.displayHeight,
                   live.frameCount == snapshot.frameCount, live.sourcePath == snapshot.sourcePath,
                   live.createdAt == snapshot.createdAt else {
                 return "相关片段已修改、删除或改为目标素材，请重新计算后再操作。"
             }
         }
-        for (id, scale) in scales {
+        for (id, alignment) in alignments {
+            let scale = alignment.scale
             guard expectedByID[id] != nil, scale.isFinite,
                   (PetClipPresentationPolicy.minimumClipScale...PetClipPresentationPolicy.maximumClipScale).contains(scale) else {
                 return "批量倍率无效，未保存任何修改。"
@@ -436,7 +474,10 @@ final class LibraryStore {
         }
         let previous = state
         for index in state.clips.indices {
-            if let scale = scales[state.clips[index].id] { state.clips[index].clipScale = scale }
+            if let alignment = alignments[state.clips[index].id] {
+                state.clips[index].clipScale = alignment.scale
+                state.clips[index].positionOffset = alignment.offset
+            }
         }
         if let error = save() {
             state = previous

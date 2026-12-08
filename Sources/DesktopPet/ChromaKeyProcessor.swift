@@ -436,6 +436,11 @@ enum TransitionMatcher {
         return total
     }
 
+    static func matches(from: PetClip, to: PetClip, threshold: Double) -> Bool {
+        let similarity = score(from: from, to: to)
+        return similarity > 0 && similarity >= threshold
+    }
+
     static func score(from: PetClip, to: PetClip) -> Double {
         FrameFingerprint.similarity(from.lastFingerprint, to.firstFingerprint)
     }

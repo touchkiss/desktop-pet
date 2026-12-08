@@ -19,6 +19,16 @@ final class FirstFrameScaleCalibrationTests: XCTestCase {
         XCTAssertEqual(reference.displayArea, 10000, accuracy: 0.001)
     }
 
+    func testAlignmentMatchesHeightAndBottomCenterIncludingReferenceOffset() throws {
+        let display = CGSize(width: 200, height: 200)
+        let ref = try XCTUnwrap(silhouette(rect: CGRect(x: 12, y: 4, width: 20, height: 20), display: display))
+        let target = try XCTUnwrap(silhouette(rect: CGRect(x: 4, y: 20, width: 10, height: 10), display: display))
+        let alignment = try XCTUnwrap(target.alignment(to: ref, scale: 1.2, offset: .init(x: 3, y: -4)))
+        XCTAssertEqual(alignment.scale, 2.4, accuracy: 0.00001)
+        XCTAssertEqual(alignment.offset, ClipPositionOffset(x: 147, y: -28))
+        XCTAssertNil(target.alignment(to: ref, scale: 2, offset: .zero))
+    }
+
     func testDifferentRasterResolutionsHaveSamePhysicalArea() throws {
         let a = try XCTUnwrap(silhouette(rect: CGRect(x: 10, y: 10, width: 20, height: 20), display: CGSize(width: 200, height: 200)))
         let b = try XCTUnwrap(silhouette(width: 80, height: 80, rect: CGRect(x: 20, y: 20, width: 40, height: 40), display: CGSize(width: 200, height: 200)))

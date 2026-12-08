@@ -41,4 +41,21 @@ final class IdleDisplaySleepLeaseTests: XCTestCase {
         XCTAssertThrowsError(try lease.setEnabled(false))
         XCTAssertFalse(lease.isEnabled)
     }
+    func testLockReleasesAssertionAndUnlockRestoresOnlyWhenEnabled() throws {
+        var acquired = 0
+        var released: [UInt32] = []
+        let lease = IdleDisplaySleepLease(acquire: { acquired += 1; return UInt32(acquired) }, release: { released.append($0) })
+        try lease.update(preferred: true, locked: false)
+        try lease.update(preferred: true, locked: true)
+        XCTAssertFalse(lease.isEnabled)
+        XCTAssertEqual(released, [1])
+        try lease.update(preferred: true, locked: false)
+        XCTAssertTrue(lease.isEnabled)
+        try lease.update(preferred: false, locked: true)
+        try lease.update(preferred: false, locked: false)
+        XCTAssertFalse(lease.isEnabled)
+        XCTAssertEqual(acquired, 2)
+        XCTAssertEqual(released, [1, 2])
+    }
+
 }

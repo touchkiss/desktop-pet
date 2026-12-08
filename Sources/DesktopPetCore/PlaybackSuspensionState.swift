@@ -1,6 +1,6 @@
 /// System and display power notifications may overlap and arrive more than once.
 public struct PlaybackSuspensionState {
-    public enum Reason: Hashable { case system, display }
+    public enum Reason: Hashable { case system, display, locked }
     private var reasons: Set<Reason> = []
     public var isSuspended: Bool { !reasons.isEmpty }
 

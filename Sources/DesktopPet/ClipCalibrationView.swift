@@ -4,32 +4,29 @@ import DesktopPetCore
 /// A paused comparison independent of the full-motion preview and desktop playback.
 @MainActor
 final class ClipCalibrationView: NSStackView {
-    var onBatchCalibration: ((PetClip) -> Void)?
-    var onUndoBatchCalibration: (() -> Void)?
-    private static let referenceKey = "clipCalibration.referenceClipID"
-    private let defaults: UserDefaults
+    var onAlignment: ((String, Double, ClipPositionOffset) -> Void)?
+    var onPositionOffsetChanged: ((String, ClipPositionOffset) -> Void)?
     private let canvas = ClipCalibrationCanvas()
     private let sizeEditor = NSStackView()
-    private let batchButton = NSButton(title: "首帧批量标定…", target: nil, action: nil)
-    private let undoBatchButton = NSButton(title: "撤销批量标定", target: nil, action: nil)
-    private let referencePopup = NSPopUpButton()
+    private let alignButton = NSButton(title: "一键对齐", target: nil, action: nil)
+    private var matchThreshold = 1.0
     private let referenceInfo = NSTextField(labelWithString: "")
     private let frameSlider = NSSlider()
     private let frameLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let positionLabel = NSTextField(labelWithString: "")
     private let opacitySlider = NSSlider(value: 0.3, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let opacityLabel = NSTextField(labelWithString: "30%")
     private let zoomSlider = NSSlider(value: 1, minValue: 0.2, maxValue: 2, target: nil, action: nil)
     private let zoomLabel = NSTextField(labelWithString: "100%")
-    private var clips: [PetClip] = []
     private var current: PetClip?
     private var reference: PetClip?
     private var globalScale = 1.0
     private var frameIndex = 1
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        super.init(frame: .zero)
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        canvas.onOffsetChanged = { [weak self] point in self?.positionEdited(point) }
         orientation = .vertical
         alignment = .leading
         spacing = 8
@@ -38,28 +35,22 @@ final class ClipCalibrationView: NSStackView {
         title.font = .boldSystemFont(ofSize: 13)
         addArrangedSubview(title)
 
-        referencePopup.target = self
-        referencePopup.action = #selector(referenceChanged)
-        referencePopup.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        referencePopup.setAccessibilityLabel("标定参照片段")
-        let refresh = NSButton(title: "更新参照", target: self, action: #selector(refreshReference))
-        addArrangedSubview(row([NSTextField(labelWithString: "参照"), referencePopup, refresh]))
         referenceInfo.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         referenceInfo.textColor = .secondaryLabelColor
         addArrangedSubview(referenceInfo)
-        batchButton.target = self
-        batchButton.action = #selector(batchCalibrationRequested)
-        undoBatchButton.target = self
-        undoBatchButton.action = #selector(undoBatchCalibrationRequested)
-        undoBatchButton.isEnabled = false
-        addArrangedSubview(row([batchButton, undoBatchButton]))
-
         let visible = NSButton(checkboxWithTitle: "显示参照", target: self, action: #selector(visibilityChanged(_:)))
         visible.state = .on
         let guides = NSButton(checkboxWithTitle: "辅助线", target: self, action: #selector(guidesChanged(_:)))
         guides.state = .on
         let reset = NSButton(title: "重置对齐", target: self, action: #selector(resetAlignment))
-        addArrangedSubview(row([visible, guides, reset]))
+        alignButton.target = self
+        alignButton.action = #selector(alignFirstFrame)
+        alignButton.toolTip = "按参照首帧对齐当前片段首帧的主体大小和位置"
+        alignButton.isHidden = true
+        addArrangedSubview(row([visible, guides, reset, alignButton]))
+        positionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        positionLabel.textColor = .secondaryLabelColor
+        addArrangedSubview(positionLabel)
 
         opacitySlider.target = self
         opacitySlider.action = #selector(opacityChanged)
@@ -98,7 +89,7 @@ final class ClipCalibrationView: NSStackView {
         statusLabel.textColor = .systemOrange
         statusLabel.preferredMaxLayoutWidth = 400
         addArrangedSubview(statusLabel)
-        let hint = NSTextField(wrappingLabelWithString: "拖动实色猫对齐轮廓；片段倍率即时保存。画布缩放同时作用于两只猫，不改变实际大小。参照固定为选定时的首帧与倍率。")
+        let hint = NSTextField(wrappingLabelWithString: "点击画布后用方向键微调，Shift＋方向键加快移动，也可拖动实色猫。位置和倍率自动保存并用于桌面播放；画布缩放只影响预览。")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         hint.preferredMaxLayoutWidth = 400
@@ -109,18 +100,9 @@ final class ClipCalibrationView: NSStackView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func setBatchState(busy: Bool, canUndo: Bool) {
-        batchButton.title = busy ? "正在分析首帧…" : "首帧批量标定…"
-        batchButton.isEnabled = !busy
-        undoBatchButton.isEnabled = !busy && canUndo
-    }
+    var hasKeyboardFocus: Bool { window?.firstResponder === canvas }
 
-    @objc private func batchCalibrationRequested() {
-        guard let reference else { return }
-        onBatchCalibration?(reference)
-    }
-
-    @objc private func undoBatchCalibrationRequested() { onUndoBatchCalibration?() }
+    func focusCanvas() { window?.makeFirstResponder(canvas) }
 
     /// Keep scale controls next to the bottom of the canvas in a short viewport.
     func setSizeEditor(_ editor: NSView) {
@@ -131,29 +113,19 @@ final class ClipCalibrationView: NSStackView {
         sizeEditor.addArrangedSubview(editor)
     }
 
-    func configure(clip: PetClip, all: [PetClip], globalScale: Double) {
+    func configure(clip: PetClip, reference: PetClip?, globalScale: Double, threshold: Double) {
+        matchThreshold = threshold
         let changedClip = current?.id != clip.id
         let changedGlobal = self.globalScale != globalScale
         current = clip
         self.globalScale = globalScale
-        clips = all.filter { $0.libraryTab == .cats }
-        let preferred = reference?.id ?? defaults.string(forKey: Self.referenceKey)
-        let resolved = ClipCalibrationGeometry.referenceID(preferred: preferred, available: clips.map(\.id))
-        referencePopup.removeAllItems()
-        for (index, item) in clips.enumerated() {
-            referencePopup.addItem(withTitle: item.displayTitle(indexInLibrary: all.firstIndex(where: { $0.id == item.id }) ?? index))
-            referencePopup.lastItem?.representedObject = item.id
-        }
-        if let resolved, let index = clips.firstIndex(where: { $0.id == resolved }) {
-            referencePopup.selectItem(at: index)
-        }
-        let changedReference = reference?.id != resolved
-        if changedReference {
-            captureReference(id: resolved)
+        let changedReference = self.reference?.id != reference?.id
+        self.reference = reference
+        if changedReference || canvas.referenceImage == nil {
+            canvas.referenceImage = reference.flatMap { NSImage(contentsOf: AppPaths.frameURL(clipID: $0.id, index: 1)) }
         }
         if changedClip {
             frameIndex = 1
-            canvas.offset = .zero
         }
         frameIndex = min(max(1, clip.frameCount), frameIndex)
         frameSlider.minValue = 1
@@ -166,16 +138,14 @@ final class ClipCalibrationView: NSStackView {
 
     func setClipScale(_ scale: Double) {
         current?.clipScale = scale
-        if let index = clips.firstIndex(where: { $0.id == current?.id }) {
-            clips[index].clipScale = scale
-        }
+        if reference?.id == current?.id { reference?.clipScale = scale }
         updateSizes()
     }
 
     /// Clears current material without discarding the reference snapshot.
     func clearCurrent() {
         current = nil
-        clips = []
+        alignButton.isHidden = true
         canvas.currentImage = nil
         canvas.needsDisplay = true
     }
@@ -187,17 +157,6 @@ final class ClipCalibrationView: NSStackView {
         return stack
     }
 
-    private func captureReference(id: String?) {
-        reference = clips.first { $0.id == id }
-        if let reference {
-            defaults.set(reference.id, forKey: Self.referenceKey)
-            canvas.referenceImage = NSImage(contentsOf: AppPaths.frameURL(clipID: reference.id, index: 1))
-        } else {
-            defaults.removeObject(forKey: Self.referenceKey)
-            canvas.referenceImage = nil
-        }
-    }
-
     private func loadCurrentFrame() {
         guard let current else { return }
         canvas.currentImage = ClipMedia.image(id: current.id, index: frameIndex, fps: current.fps)
@@ -207,10 +166,20 @@ final class ClipCalibrationView: NSStackView {
     }
 
     private func updateSizes() {
+        if let current, let reference {
+            alignButton.isHidden = !FirstFrameCalibrationAnalyzer.matches(current, reference: reference, threshold: matchThreshold)
+        } else {
+            alignButton.isHidden = true
+        }
         canvas.currentSize = current?.effectiveDisplaySize(globalScale: globalScale) ?? .zero
         canvas.referenceSize = reference?.effectiveDisplaySize(globalScale: globalScale) ?? .zero
+        canvas.offset = current?.positionOffset.scaled(globalScale: globalScale) ?? .zero
+        canvas.referenceOffset = reference?.positionOffset.scaled(globalScale: globalScale) ?? .zero
+        canvas.nudgeStep = PetClipPresentationPolicy.effectiveScale(clipScale: 1, globalScale: globalScale)
+        let offset = current?.positionOffset ?? .zero
+        positionLabel.stringValue = String(format: "偏移 X %+.1f · Y %+.1f（自动保存）", offset.x, offset.y)
         if let reference {
-            referenceInfo.stringValue = String(format: "参照快照 %.2f× · %.0f × %.0f pt", reference.clipScale, canvas.referenceSize.width, canvas.referenceSize.height)
+            referenceInfo.stringValue = String(format: "全局参照 %@ · %.2f× · %.0f × %.0f pt", reference.name, reference.clipScale, canvas.referenceSize.width, canvas.referenceSize.height)
         } else {
             referenceInfo.stringValue = "没有可用的猫猫参照"
         }
@@ -234,19 +203,6 @@ final class ClipCalibrationView: NSStackView {
         canvas.baseScale = ClipCalibrationGeometry.fitScale(current: canvas.currentSize, reference: canvas.referenceSize, canvas: CGSize(width: 400, height: 320))
         zoomSlider.doubleValue = 1
         zoomChanged()
-    }
-
-    @objc private func referenceChanged() {
-        captureReference(id: referencePopup.selectedItem?.representedObject as? String)
-        canvas.offset = .zero
-        updateSizes()
-        fitViewport()
-    }
-
-    @objc private func refreshReference() {
-        captureReference(id: reference?.id)
-        updateSizes()
-        fitViewport()
     }
 
     @objc private func frameChanged() {
@@ -278,14 +234,43 @@ final class ClipCalibrationView: NSStackView {
         canvas.needsDisplay = true
     }
 
+    @objc private func alignFirstFrame() {
+        guard !alignButton.isHidden, let current, let reference else { return }
+        do {
+            let source = try FirstFrameCalibrationAnalyzer.silhouette(for: reference)
+            guard let alignment = try FirstFrameCalibrationAnalyzer.alignment(for: current, reference: reference, shape: source) else {
+                statusLabel.stringValue = "对齐所需的倍率或偏移超出范围。"
+                statusLabel.isHidden = false
+                return
+            }
+            frameIndex = 1
+            loadCurrentFrame()
+            onAlignment?(current.id, alignment.scale, alignment.offset)
+        } catch {
+            statusLabel.stringValue = error.localizedDescription
+            statusLabel.isHidden = false
+        }
+    }
+
     @objc private func resetAlignment() {
-        canvas.offset = .zero
-        canvas.needsDisplay = true
+        positionEdited(.zero)
+    }
+
+    private func positionEdited(_ point: CGPoint) {
+        guard var current else { return }
+        let scale = PetClipPresentationPolicy.effectiveScale(clipScale: 1, globalScale: globalScale)
+        let offset = ClipPositionOffset(x: point.x / scale, y: point.y / scale)
+        current.positionOffset = offset
+        self.current = current
+        if reference?.id == current.id { reference?.positionOffset = offset }
+        updateSizes()
+        onPositionOffsetChanged?(current.id, offset)
     }
 }
 
 @MainActor
-private final class ClipCalibrationCanvas: NSView {
+final class ClipCalibrationCanvas: NSView {
+    var onOffsetChanged: ((CGPoint) -> Void)?
     var currentImage: NSImage?
     var referenceImage: NSImage?
     var currentSize: CGSize = .zero
@@ -293,6 +278,8 @@ private final class ClipCalibrationCanvas: NSView {
     var baseScale: CGFloat = 1
     var zoom: CGFloat = 1
     var offset: CGPoint = .zero
+    var referenceOffset: CGPoint = .zero
+    var nudgeStep: CGFloat = 1
     var referenceOpacity: CGFloat = 0.3
     var showsReference = true
     var showsGuides = true
@@ -301,7 +288,7 @@ private final class ClipCalibrationCanvas: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setAccessibilityElement(true)
-        setAccessibilityLabel("尺寸标定画布，可拖动当前猫调整对照位置")
+        setAccessibilityLabel("尺寸标定画布，点击后方向键微调，Shift加速，拖动自动保存")
     }
 
     @available(*, unavailable)
@@ -324,7 +311,8 @@ private final class ClipCalibrationCanvas: NSView {
         currentImage?.draw(in: currentRect, from: .zero, operation: .sourceOver, fraction: 1)
         // Draw the ghost last so it remains visible over opaque current pixels.
         if showsReference {
-            let rect = ClipCalibrationGeometry.imageRect(size: referenceSize, canvas: bounds.size, scale: scale)
+            let referenceTranslation = CGPoint(x: referenceOffset.x * scale, y: referenceOffset.y * scale)
+            let rect = ClipCalibrationGeometry.imageRect(size: referenceSize, canvas: bounds.size, scale: scale, offset: referenceTranslation)
             referenceImage?.draw(in: rect, from: .zero, operation: .sourceOver, fraction: referenceOpacity)
         }
         if showsGuides {
@@ -337,8 +325,33 @@ private final class ClipCalibrationCanvas: NSView {
             lines.line(to: NSPoint(x: bounds.width, y: ClipCalibrationGeometry.baseline))
             lines.stroke()
         }
-        NSColor.separatorColor.setStroke()
-        NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5)).stroke()
+        let focused = window?.firstResponder === self
+        (focused ? NSColor.keyboardFocusIndicatorColor : NSColor.separatorColor).setStroke()
+        let border = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+        border.lineWidth = focused ? 2 : 1
+        border.stroke()
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return true }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return true }
+
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.intersection([.command, .control]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        let step = nudgeStep * (event.modifierFlags.contains(.shift) ? 10 : 1)
+        switch event.keyCode {
+        case 123: offset.x -= step
+        case 124: offset.x += step
+        case 125: offset.y -= step
+        case 126: offset.y += step
+        default: super.keyDown(with: event); return
+        }
+        needsDisplay = true
+        onOffsetChanged?(offset)
     }
 
     override func resetCursorRects() {
@@ -346,6 +359,7 @@ private final class ClipCalibrationCanvas: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         dragPoint = convert(event.locationInWindow, from: nil)
     }
 
@@ -358,6 +372,7 @@ private final class ClipCalibrationCanvas: NSView {
         offset.y += (point.y - previous.y) / scale
         dragPoint = point
         needsDisplay = true
+        onOffsetChanged?(offset)
     }
 
     override func mouseUp(with event: NSEvent) {

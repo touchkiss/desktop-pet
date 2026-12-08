@@ -3,7 +3,7 @@ import DesktopPetCore
 
 /// Transparent pet surface: drag opaque pixels to move the floating window.
 final class PetContentView: NSView {
-    let video = AlphaVideoPlayback()
+    let video = AlphaVideoPlayback(holdsFrameBetweenClips: true)
 
     func renderedSnapshot() -> NSImage? {
         guard let source = video.isActive ? video.snapshot() : image else { return nil }
@@ -126,6 +126,7 @@ final class PetWindowController: NSWindowController {
     private let engine: PlaylistEngine
     private var frameCache: (clipID: String, index: Int, image: NSImage)?
     private var petDisplaySize: CGSize = .zero
+    private var appliedPositionOffset: CGPoint = .zero
     private var effectPadding: CGFloat = 0
     private var geometryRefreshState = DeferredGeometryRefreshState()
     private(set) var idlePresentationPhase: IdlePresentationPhase = .normal
@@ -148,7 +149,7 @@ final class PetWindowController: NSWindowController {
     /// While a teleport effect owns the visuals, the live view stays blank
     /// (the effect shows the frames instead) but frames keep flowing above.
     var suppressLiveImageForEffect = false {
-        didSet { contentView.video.layer.isHidden = suppressLiveImageForEffect }
+        didSet { contentView.video.surface.isHidden = suppressLiveImageForEffect }
     }
 
     var effectHost: PetContentView { contentView }
@@ -175,6 +176,10 @@ final class PetWindowController: NSWindowController {
 
         super.init(window: window)
 
+        contentView.video.endpointsMatch = { [weak store] fromID, toID in
+            guard let store, let from = store.clip(id: fromID), let to = store.clip(id: toID) else { return false }
+            return TransitionMatcher.matches(from: from, to: to, threshold: store.state.autoLinkThreshold)
+        }
         contentView.wantsLayer = true
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
         window.contentView = contentView
@@ -263,6 +268,15 @@ final class PetWindowController: NSWindowController {
         )
     }
 
+    private func effectivePositionOffset(for clip: PetClip) -> CGPoint {
+        clip.positionOffset.scaled(
+            globalScale: store.state.petScale,
+            presentationMultiplier: IdlePresentationPolicy.presentationMultiplier(
+                manicScale: store.state.manicScale, phase: idlePresentationPhase
+            )
+        )
+    }
+
     /// Snapshot of the current pet image (for the tile-swarm journey).
     func petSnapshot() -> CGImage? {
         guard let image = contentView.renderedSnapshot() else { return nil }
@@ -277,8 +291,7 @@ final class PetWindowController: NSWindowController {
     func movePetForTeleport(to origin: CGPoint) {
         guard let window else { return }
         window.setFrameOrigin(origin)
-        UserDefaults.standard.set(origin.x, forKey: "petOriginX")
-        UserDefaults.standard.set(origin.y, forKey: "petOriginY")
+        persistWindowOrigin(origin)
     }
 
     /// One-shot landing placement: the window takes the size of the clip
@@ -300,9 +313,13 @@ final class PetWindowController: NSWindowController {
         let frame = CGRect(origin: origin, size: size)
         guard isValidWindowFrame(frame) else { return }
         window.setFrame(frame, display: true)
+        // The teleport renderer already placed the live clip at this visual rect.
+        // Adopt its offset so thawing does not translate it a second time.
+        if let id = engine.currentClipID, let clip = store.clip(id: id) {
+            appliedPositionOffset = effectivePositionOffset(for: clip)
+        }
         contentView.needsDisplay = true
-        UserDefaults.standard.set(origin.x, forKey: "petOriginX")
-        UserDefaults.standard.set(origin.y, forKey: "petOriginY")
+        persistWindowOrigin(origin)
     }
 
     // MARK: - Thrown physics
@@ -360,8 +377,7 @@ final class PetWindowController: NSWindowController {
             if grounded, hypot(velocity.dx, velocity.dy) < 40 {
                 window.setFrameOrigin(origin)
                 stopFling()
-                UserDefaults.standard.set(origin.x, forKey: "petOriginX")
-                UserDefaults.standard.set(origin.y, forKey: "petOriginY")
+                persistWindowOrigin(origin)
                 NotificationCenter.default.post(name: .petPositionDidChange, object: origin)
                 return
             }
@@ -425,13 +441,14 @@ final class PetWindowController: NSWindowController {
 
         let index = engine.currentFrameIndex
         let displaySize = effectiveDisplaySize(for: clip)
+        let positionOffset = effectivePositionOffset(for: clip)
         let paddedSize = CGSize(
             width: displaySize.width + effectPadding * 2,
             height: displaySize.height + effectPadding * 2
         )
         guard PetClipPresentationPolicy.isValidDisplaySize(displaySize),
               PetClipPresentationPolicy.isValidDisplaySize(paddedSize),
-              let geometryFrame = resolvedGeometryFrame(window: window, paddedSize: paddedSize) else {
+              let geometryFrame = resolvedGeometryFrame(window: window, paddedSize: paddedSize, positionOffset: positionOffset) else {
             handleUnrenderableFrame(clipID: id, frameIndex: index)
             return
         }
@@ -441,14 +458,18 @@ final class PetWindowController: NSWindowController {
         // During a teleport trip the controller owns geometry. A skipped
         // update is remembered and applied once after the renderer removes
         // its padding and releases the geometry freeze.
-        if geometryRefreshState.requestRefresh(), window.frame != geometryFrame {
-            window.setFrame(geometryFrame, display: false)
+        let previousWindowOrigin = window.frame.origin
+        if geometryRefreshState.requestRefresh() {
+            if window.frame != geometryFrame { window.setFrame(geometryFrame, display: false) }
+            appliedPositionOffset = positionOffset
         }
 
         if contentView.video.display(id: id, frame: index, frameCount: clip.frameCount,
-                                     fps: clip.fps, in: contentView, rect: contentView.imageDrawRect) {
+                                     fps: clip.fps, in: contentView, rect: contentView.imageDrawRect,
+                                     windowOriginChange: CGPoint(x: window.frame.minX - previousWindowOrigin.x,
+                                                                 y: window.frame.minY - previousWindowOrigin.y)) {
             contentView.image = nil
-            contentView.video.layer.isHidden = suppressLiveImageForEffect
+            contentView.video.surface.isHidden = suppressLiveImageForEffect
             if suppressLiveImageForEffect, let image = contentView.video.snapshot() {
                 onFrameRendered?(image)
             }
@@ -477,13 +498,9 @@ final class PetWindowController: NSWindowController {
 
     }
 
-    private func resolvedGeometryFrame(window: NSWindow, paddedSize: CGSize) -> CGRect? {
-        var frame = window.frame
-        let bottom = frame.minY
-        let centerX = frame.midX
-        guard bottom.isFinite, centerX.isFinite else { return nil }
-        frame.size = paddedSize
-        frame.origin = CGPoint(x: centerX - frame.width / 2, y: bottom)
+    private func resolvedGeometryFrame(window: NSWindow, paddedSize: CGSize, positionOffset: CGPoint) -> CGRect? {
+        var frame = ClipPositionGeometry.frame(current: window.frame, size: paddedSize,
+                                              previousOffset: appliedPositionOffset, nextOffset: positionOffset)
         if let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame {
             frame.origin = TeleportMath.clampOrigin(
                 frame.origin,
@@ -533,8 +550,13 @@ final class PetWindowController: NSWindowController {
 
     @objc private func persistPosition(_ note: Notification) {
         guard let origin = note.object as? NSPoint else { return }
-        UserDefaults.standard.set(origin.x, forKey: "petOriginX")
-        UserDefaults.standard.set(origin.y, forKey: "petOriginY")
+        persistWindowOrigin(origin)
+    }
+
+    /// Saved placement is the common anchor, not the currently translated clip's origin.
+    private func persistWindowOrigin(_ origin: CGPoint) {
+        UserDefaults.standard.set(origin.x - appliedPositionOffset.x, forKey: "petOriginX")
+        UserDefaults.standard.set(origin.y - appliedPositionOffset.y, forKey: "petOriginY")
     }
 
     @objc private func libraryChanged() {

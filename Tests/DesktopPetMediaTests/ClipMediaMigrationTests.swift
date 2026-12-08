@@ -11,8 +11,10 @@ final class ClipMediaMigrationTests: XCTestCase {
             let directory = try Self.fixture()
             defer { try? FileManager.default.removeItem(at: directory) }
             let clip = Self.clip()
+            XCTAssertFalse(ClipMediaMigration.isUpToDate(clip, directory: directory))
             let first = try Data(contentsOf: directory.appendingPathComponent("frames/00001.png"))
             try ClipMediaMigration.convert(clip, keepBackup: true, directory: directory)
+            XCTAssertTrue(ClipMediaMigration.isUpToDate(clip, directory: directory))
             XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("animation.mov").path))
             XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("frames").path)), ["00001.png", "00003.png"])
             XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("frames/00001.png")), first)
@@ -84,6 +86,33 @@ final class ClipMediaMigrationTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyHiddenPlaybackMaySelectAnIncompatibleClip() throws {
+        let directory = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LibraryStore(libraryURL: directory.appendingPathComponent("library.json"))
+        let engine = PlaylistEngine()
+        var current = Self.clip()
+        current.lastFingerprint = [1, 0]
+        current.nextClipIDs = ["different"]
+        var different = Self.clip()
+        different.id = "different"
+        different.firstFingerprint = [0, 1]
+        var similar = Self.clip()
+        similar.id = "similar"
+        similar.firstFingerprint = [1, 0]
+        for mode in PlaybackMode.allCases {
+            _ = store.update {
+                $0.clips = [similar, current, different]
+                $0.playbackMode = mode
+            }
+            XCTAssertEqual(engine.pickNext(after: current, store: store), similar.id)
+            _ = store.update { $0.clips = [current, different] }
+            XCTAssertNil(engine.pickNext(after: current, store: store))
+            XCTAssertEqual(engine.pickNext(after: current, store: store, whileHidden: true), different.id)
+        }
+    }
+
+    @MainActor
     func testNativePlaybackClockWaitsAndFinishesOnlyOnceAtLastFrame() async throws {
         let directory = try Self.fixture()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -106,6 +135,75 @@ final class ClipMediaMigrationTests: XCTestCase {
         XCTAssertEqual(finished, 1)
         engine.resumeAfterHold(playNext: false)
         XCTAssertEqual(engine.currentFrameIndex, 1)
+    }
+
+    @MainActor
+    func testRapidClipChangesHoldVisibleMovieUntilLatestLayerIsReady() async throws {
+        let directory = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await Task.detached {
+            try ClipMediaMigration.convert(Self.clip(), keepBackup: true, directory: directory)
+        }.value
+        let video = AlphaVideoPlayback(movieURLForID: { _ in directory.appendingPathComponent("animation.mov") },
+                                       holdsFrameBetweenClips: true,
+                                       powerMonitor: PlaybackPowerMonitor(notificationCenter: NotificationCenter()))
+        let view = NSView(frame: CGRect(x: 0, y: 0, width: 64, height: 48))
+        let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderBack(nil)
+        defer { video.stop(); window.orderOut(nil) }
+
+        var checkedPairs: [String] = []
+        video.endpointsMatch = { from, to in
+            checkedPairs.append("\(from)→\(to)")
+            return to == "third"
+        }
+        func display(_ id: String, frame: Int = 1, rect: CGRect? = nil, windowShift: CGPoint = .zero) {
+            XCTAssertTrue(video.display(id: id, frame: frame, frameCount: 3, fps: 24,
+                                        playing: false, in: view, rect: rect ?? view.bounds, windowOriginChange: windowShift))
+        }
+        display("first", frame: 3)
+        let first = video.layer
+        for _ in 0..<200 where !first.isReadyForDisplay {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(first.isReadyForDisplay)
+        let smallerRect = CGRect(x: 2, y: 3, width: 48, height: 40)
+        display("second", rect: smallerRect, windowShift: CGPoint(x: 8, y: 4))
+        XCTAssertEqual(first.frame, CGRect(x: -10, y: -7, width: 64, height: 48))
+        let second = video.layer
+        display("third", rect: smallerRect)
+        XCTAssertEqual(first.frame, CGRect(x: -10, y: -7, width: 64, height: 48))
+        XCTAssertTrue(first.superlayer === video.surface)
+        XCTAssertNotNil(first.player?.currentItem)
+        XCTAssertNil(second.superlayer)
+        XCTAssertEqual(video.layer.opacity, 0)
+        XCTAssertEqual(checkedPairs, ["first→second", "first→third"])
+        let third = video.layer
+        for _ in 0..<200 where third.animation(forKey: "clipFade") == nil && third.opacity == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let fade = try XCTUnwrap(third.animation(forKey: "clipFade") as? CABasicAnimation)
+        XCTAssertEqual(fade.duration, 6.0 / 24, accuracy: 0.001)
+        let outgoingFade = try XCTUnwrap(first.animation(forKey: "clipFade") as? CABasicAnimation)
+        XCTAssertEqual(fade.fromValue as? Double, 0)
+        XCTAssertEqual(fade.toValue as? Double, 1)
+        XCTAssertEqual(outgoingFade.fromValue as? Double, 1)
+        XCTAssertEqual(outgoingFade.toValue as? Double, 0)
+        XCTAssertEqual(outgoingFade.duration, fade.duration)
+        XCTAssertEqual((third.compositingFilter as? CIFilter)?.name, "CIAdditionCompositing")
+        // Interrupt the dissolve after it starts. Its completion must not clear the next handoff.
+        display("fourth")
+        XCTAssertLessThanOrEqual(video.surface.sublayers?.count ?? 0, 2)
+        for _ in 0..<200 where video.surface.sublayers?.count != 1 {
+            XCTAssertNil(video.layer.animation(forKey: "clipFade"))
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(video.layer.isReadyForDisplay)
+        XCTAssertEqual(video.layer.opacity, 1)
+        XCTAssertNil(first.superlayer)
+        XCTAssertNil(first.player)
+        XCTAssertNil(video.layer.compositingFilter)
     }
 
     @MainActor
@@ -238,6 +336,27 @@ final class ClipMediaMigrationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(players[0].rate, 0)
         XCTAssertEqual(try XCTUnwrap(video.playbackTime(for: "new")), 1.0 / 24, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testLockEventsAreDeliveredWhileDisplayAlreadySleeps() {
+        let workspace = NotificationCenter()
+        let locks = NotificationCenter()
+        let power = PlaybackPowerMonitor(notificationCenter: workspace, distributedCenter: locks)
+        var changes: [Bool] = []
+        let observer = power.changes.addObserver(forName: PlaybackPowerMonitor.lockDidChange, object: nil, queue: nil) { _ in
+            MainActor.assumeIsolated { changes.append(power.isLocked) }
+        }
+        defer { power.changes.removeObserver(observer) }
+        workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        locks.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        XCTAssertTrue(power.isLocked)
+        XCTAssertTrue(power.isSuspended)
+        locks.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        XCTAssertEqual(changes, [true, false])
+        XCTAssertTrue(power.isSuspended)
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertFalse(power.isSuspended)
     }
 
     @MainActor

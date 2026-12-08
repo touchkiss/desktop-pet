@@ -36,6 +36,10 @@ final class IOKitIdleDisplaySleepController {
 
     var isEnabled: Bool { lease.isEnabled }
 
+    func update(preferred: Bool, locked: Bool) throws {
+        try lease.update(preferred: preferred, locked: locked)
+    }
+
     func setEnabled(_ enabled: Bool) throws {
         try lease.setEnabled(enabled)
     }
