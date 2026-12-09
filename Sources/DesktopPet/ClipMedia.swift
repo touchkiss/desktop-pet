@@ -3,7 +3,7 @@ import AVFoundation
 import ImageIO
 import CoreImage
 
-/// Published movies are immutable. Original sequence backups are never used for normal playback.
+/// Published movies are replaced as a unit. Sequence backups are never used for normal playback.
 enum ClipMedia {
     static func movieURL(id: String) -> URL {
         AppPaths.frameURL(clipID: id, index: 1).deletingLastPathComponent()
@@ -88,14 +88,22 @@ final class AlphaVideoPlayback: NSObject {
         surface.addSublayer(layer)
         powerMonitor.changes.addObserver(self, selector: #selector(powerChanged),
                                         name: PlaybackPowerMonitor.didChange, object: powerMonitor)
+        NotificationCenter.default.addObserver(self, selector: #selector(mediaChanged(_:)),
+                                               name: .clipMediaDidChange, object: nil)
     }
 
     isolated deinit {
         powerMonitor.changes.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
         releasePlayer()
     }
 
     var isActive: Bool { id != nil }
+
+    @objc private func mediaChanged(_ notification: Notification) {
+        guard let changedID = notification.object as? String, changedID == id else { return }
+        stop()
+    }
 
     @discardableResult
     func display(id: String, frame: Int, frameCount: Int, fps: Double,

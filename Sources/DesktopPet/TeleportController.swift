@@ -523,6 +523,7 @@ final class TeleportController {
             }
             return false
         }
+        store.recordPlay(id: preyID)
         suppressReminderThisTrip = true
         return true
     }

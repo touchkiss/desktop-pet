@@ -3,8 +3,8 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Chroma-key that only removes green connected to the image border,
-/// so subject interiors (even green-tinted fur) stay opaque.
+/// Chroma-key that removes border-connected green and close matches to the
+/// screen color in enclosed gaps.
 enum EdgeConnectedKeyer {
     struct Bounds {
         var minX: Int
@@ -57,7 +57,8 @@ enum EdgeConnectedKeyer {
     static func keyPNG(
         at inputURL: URL,
         outputURL: URL? = nil,
-        settings: ChromaKeySettings
+        settings: ChromaKeySettings,
+        rekeying: Bool = false
     ) throws -> Bounds {
         guard let source = CGImageSourceCreateWithURL(inputURL as CFURL, [
             kCGImageSourceShouldCache: false
@@ -109,7 +110,8 @@ enum EdgeConnectedKeyer {
             key: key,
             similarity: s.similarity,
             blend: s.blend,
-            despillMix: s.despillMix
+            despillMix: s.despillMix,
+            rekeying: rekeying
         )
 
         let bounds = opaqueBounds(pixels: pixels, width: width, height: height, alphaThreshold: 12)
@@ -202,7 +204,8 @@ enum EdgeConnectedKeyer {
         key: (r: Double, g: Double, b: Double),
         similarity: Double,
         blend: Double,
-        despillMix: Double
+        despillMix: Double,
+        rekeying: Bool
     ) {
         let count = width * height
 
@@ -226,71 +229,116 @@ enum EdgeConnectedKeyer {
         // 0.04 → ~0.42, 0.18 → ~0.28, 0.50 → ~0.08
         let t = min(1, max(0, (similarity - 0.04) / 0.46))
         let minScore = Float(0.42 - t * 0.34)
-        var isScreen = [Bool](repeating: false, count: count)
-        for i in 0..<count {
-            isScreen[i] = score[i] >= minScore
-        }
-
-        // Only remove screen that is connected to the frame border.
         var isBG = [Bool](repeating: false, count: count)
-        var queue = [Int]()
+        var queue: [Int] = []
         queue.reserveCapacity(width + height)
 
-        func trySeed(_ idx: Int) {
-            if isScreen[idx], !isBG[idx] {
-                isBG[idx] = true
-                queue.append(idx)
+        func visitNeighbors(of index: Int, _ visit: (Int) -> Void) {
+            let x = index % width
+            if x > 0 { visit(index - 1) }
+            if x + 1 < width { visit(index + 1) }
+            if index >= width { visit(index - width) }
+            if index + width < count { visit(index + width) }
+        }
+
+        func markBackground(_ index: Int) {
+            isBG[index] = true
+            queue.append(index)
+        }
+
+        func visitExterior(_ index: Int) {
+            if !isBG[index], score[index] >= minScore || pixels[index * 4 + 3] == 0 {
+                markBackground(index)
             }
         }
 
+        // Only border-connected transparent pixels seed the exterior fill.
         for x in 0..<width {
-            trySeed(x)
-            trySeed((height - 1) * width + x)
+            visitExterior(x)
+            visitExterior((height - 1) * width + x)
         }
         for y in 0..<height {
-            trySeed(y * width)
-            trySeed(y * width + (width - 1))
+            visitExterior(y * width)
+            visitExterior(y * width + width - 1)
         }
-
         var head = 0
         while head < queue.count {
-            let i = queue[head]
+            let index = queue[head]
             head += 1
-            let x = i % width
-            let y = i / width
-            let neighbors = [
-                x > 0 ? i - 1 : -1,
-                x + 1 < width ? i + 1 : -1,
-                y > 0 ? i - width : -1,
-                y + 1 < height ? i + width : -1
-            ]
-            for n in neighbors where n >= 0 {
-                if !isBG[n], isScreen[n] {
-                    isBG[n] = true
-                    queue.append(n)
+            visitNeighbors(of: index, visitExterior)
+        }
+        let exteriorCount = queue.count
+
+        // Start enclosed holes with existing transparency or high-confidence screen pixels.
+        let enclosedMinScore: Float = 0.55
+        let enclosedMaxColorDistance = rekeying ? 0.075 + t * 0.26 : 0.075
+        let keyIntensity = max(sampledKey.g, 1.0 / 255)
+        let keyRed = sampledKey.r / keyIntensity
+        let keyGreen = sampledKey.g / keyIntensity
+        let keyBlue = sampledKey.b / keyIntensity
+
+        func enclosedColorDistance(at index: Int) -> Double {
+            let offset = index * 4
+            let green = Double(pixels[offset + 1])
+            return colorDistance(
+                Double(pixels[offset]) / green, 1, Double(pixels[offset + 2]) / green,
+                keyRed, keyGreen, keyBlue
+            )
+        }
+
+        for index in 0..<count where !isBG[index] {
+            if pixels[index * 4 + 3] == 0 ||
+                (score[index] >= enclosedMinScore && enclosedColorDistance(at: index) <= enclosedMaxColorDistance) {
+                markBackground(index)
+            }
+        }
+
+        // Mixed screen colors are weaker near the contour. Follow them outward only
+        // for a short distance from a confirmed hole, with extra tolerance for HEVC chroma shifts.
+        let edgeTolerance = rekeying ? 0.27 + t * 0.20 : 0.13
+        let edgeMinScore = max(minScore, 0.28)
+        let edgeRadius = rekeying ? min(8, max(2, min(width, height) / 42)) : 2
+        let maxBlueOverRed = max(0, keyBlue - keyRed) + 0.08
+        for _ in 0..<edgeRadius {
+            let layerEnd = queue.count
+            if head == layerEnd { break }
+            while head < layerEnd {
+                let index = queue[head]
+                head += 1
+                visitNeighbors(of: index) { neighbor in
+                    guard !isBG[neighbor], score[neighbor] >= edgeMinScore else { return }
+                    let offset = neighbor * 4
+                    let green = Double(pixels[offset + 1])
+                    let blueOverRed = (Double(pixels[offset + 2]) - Double(pixels[offset])) / green
+                    if blueOverRed <= maxBlueOverRed && enclosedColorDistance(at: neighbor) <= edgeTolerance {
+                        markBackground(neighbor)
+                    }
                 }
             }
         }
 
-        // Eat leftover green speckles that touch confirmed BG — still never through non-screen pixels.
-        for _ in 0..<3 {
-            var add = [Int]()
-            for i in 0..<count where !isBG[i] && isScreen[i] {
-                let x = i % width
-                let y = i / width
-                let touches =
-                    (x > 0 && isBG[i - 1]) ||
-                    (x + 1 < width && isBG[i + 1]) ||
-                    (y > 0 && isBG[i - width]) ||
-                    (y + 1 < height && isBG[i + width])
-                if touches { add.append(i) }
+        // Despill two pixels into the foreground around enclosed holes. This also
+        // removes chroma spill that remains farther than the single-pixel feather.
+        var innerFringe: [UInt8] = []
+        if despillMix > 0, queue.count > exteriorCount {
+            innerFringe = [UInt8](repeating: 0, count: count)
+            head = exteriorCount
+            for distance: UInt8 in 1...2 {
+                let layerEnd = queue.count
+                while head < layerEnd {
+                    let index = queue[head]
+                    head += 1
+                    visitNeighbors(of: index) { neighbor in
+                        if !isBG[neighbor], innerFringe[neighbor] == 0 {
+                            innerFringe[neighbor] = distance
+                            queue.append(neighbor)
+                        }
+                    }
+                }
             }
-            if add.isEmpty { break }
-            for i in add { isBG[i] = true }
         }
 
-        // Hard key: border-connected screen → fully transparent.
-        // Softness only on the FG/BG boundary ring (does not punch holes in the subject).
+        // Keyed screen is fully transparent. Feather only the neighboring foreground.
         let feather = Float(max(0, min(0.4, blend)))
         for i in 0..<count {
             let o = i * 4
@@ -301,8 +349,6 @@ enum EdgeConnectedKeyer {
                 pixels[o + 3] = 0
                 continue
             }
-
-            pixels[o + 3] = 255
 
             let x = i % width
             let y = i / width
@@ -316,11 +362,13 @@ enum EdgeConnectedKeyer {
                 if feather > 0.001, score[i] > 0.05 {
                     // Soft fringe: more screen-like → more transparent, scaled by blend.
                     let a = 1.0 - Double(min(1, score[i] * (0.55 + feather)))
-                    pixels[o + 3] = UInt8(max(0, min(255, Int((a * 255).rounded()))))
+                    pixels[o + 3] = UInt8((a * Double(pixels[o + 3])).rounded())
                 }
-                if despillMix > 0 {
-                    despillGreen(&pixels, at: o, mix: despillMix)
-                }
+            }
+            let innerDistance = innerFringe.isEmpty ? 0 : innerFringe[i]
+            if despillMix > 0, nearBG || innerDistance > 0 {
+                let multiplier = innerDistance == 1 ? 2.5 : (innerDistance == 2 ? 1.5 : 1)
+                despillGreen(&pixels, at: o, mix: min(1, despillMix * multiplier))
             }
         }
     }

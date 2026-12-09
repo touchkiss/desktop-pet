@@ -69,7 +69,12 @@ enum FirstFrameCalibrationAnalyzer {
         return result
     }
 
-    static func alignment(for target: PetClip, reference: PetClip, shape: FirstFrameSilhouette) throws -> Alignment? {
+    static func alignment(for target: PetClip, reference: PetClip) throws -> Alignment? {
+        let shape = try silhouette(for: reference)
+        return try alignment(for: target, reference: reference, shape: shape)
+    }
+
+    private static func alignment(for target: PetClip, reference: PetClip, shape: FirstFrameSilhouette) throws -> Alignment? {
         let targetShape = try silhouette(for: target)
         return targetShape.alignment(to: shape, scale: reference.clipScale, offset: reference.positionOffset)
             .map { Alignment(scale: $0.scale, offset: $0.offset) }

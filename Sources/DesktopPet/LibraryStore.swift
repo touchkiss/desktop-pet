@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Darwin
 import DesktopPetCore
 
 enum AppPaths {
@@ -168,6 +169,7 @@ final class LibraryStore {
                 s.clips[i].nextClipIDs.removeAll { $0 == id }
             }
             s.activeQueue.removeAll { $0 == id }
+            s.recentPlaybackIDs.removeAll { $0 == id }
         }
         let dir = AppPaths.clipDirectory(id: id)
         try? FileManager.default.removeItem(at: dir)
@@ -322,11 +324,101 @@ final class LibraryStore {
         importProgress = nil
     }
 
+    func prepareRekey(clip: PetClip, directory: URL? = nil) throws -> RekeyStaging {
+        let original = directory ?? AppPaths.clipDirectory(id: clip.id)
+        guard ClipMediaMigration.isUpToDate(clip, directory: original) else {
+            throw ChromaKeyError.processFailed("此片段的透明 HEVC 尚未准备好。")
+        }
+        let staging = original.deletingLastPathComponent()
+            .appendingPathComponent(".rekey-\(UUID().uuidString)", isDirectory: true)
+        let snapshot = staging.appendingPathComponent("input.mov")
+        do {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            try FileManager.default.linkItem(at: original.appendingPathComponent("animation.mov"), to: snapshot)
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
+        }
+        let preview = ImportStaging(
+            clipID: clip.id, displayName: clip.name, localSourceURL: snapshot,
+            clipDirectory: staging, duration: clip.duration
+        )
+        return RekeyStaging(preview: preview, clip: clip, originalDirectory: original)
+    }
+
+    /// Publish movie, thumbnails and receipt as one directory, then persist the new fingerprints.
+    @MainActor
+    func commitRekey(staging: RekeyStaging, settings: ChromaKeySettings) async throws {
+        let preview = staging.preview
+        let original = staging.originalDirectory
+        let replacement = preview.clipDirectory.appendingPathComponent("replacement", isDirectory: true)
+        var cleanupStaging = true
+        defer {
+            if cleanupStaging { discardStaging(preview) }
+            importProgress = nil
+        }
+        importProgress = ImportProgress(clipName: preview.displayName, fraction: 0.2, message: "正在重新抠图…")
+
+        let rendered = try await Task.detached(priority: .userInitiated) {
+            let frames = try await TransparentClipRekeyer.renderFrames(
+                source: preview.localSourceURL, clip: staging.clip, settings: settings,
+                directory: replacement.appendingPathComponent("frames", isDirectory: true)
+            )
+            let first = try FrameFingerprint.make(from: frames[0])
+            let last = try FrameFingerprint.make(from: frames[frames.count - 1])
+            try ClipMediaMigration.convert(staging.clip, keepBackup: false, directory: replacement)
+
+            let manager = FileManager.default
+            let generated = Set(["animation.mov", "animation.validated.json", "frames"])
+            for entry in try manager.contentsOfDirectory(at: original, includingPropertiesForKeys: nil)
+            where !generated.contains(entry.lastPathComponent) {
+                try manager.copyItem(at: entry, to: replacement.appendingPathComponent(entry.lastPathComponent))
+            }
+            return (first, last)
+        }.value
+
+        let liveMovie = original.appendingPathComponent("animation.mov")
+        let liveAttributes = try FileManager.default.attributesOfItem(atPath: liveMovie.path)
+        let stagedAttributes = try FileManager.default.attributesOfItem(atPath: preview.localSourceURL.path)
+        guard let index = state.clips.firstIndex(where: { $0.id == preview.clipID }),
+              let inode = liveAttributes[.systemFileNumber] as? NSNumber,
+              inode == stagedAttributes[.systemFileNumber] as? NSNumber,
+              state.clips[index].frameCount == staging.clip.frameCount,
+              state.clips[index].fps == staging.clip.fps else {
+            throw ChromaKeyError.processFailed("原片段已发生变化，请重新打开预览。")
+        }
+        try Self.swapDirectories(original, replacement)
+        let previous = state
+        state.clips[index].firstFingerprint = rendered.0
+        state.clips[index].lastFingerprint = rendered.1
+        rebuildAutoLinksIfNeeded(in: &state)
+        let previousError = lastError
+        if let error = save() {
+            state = previous
+            if previousError == nil { consumeLastError(ifMatching: error) }
+            do {
+                try Self.swapDirectories(original, replacement)
+            } catch {
+                cleanupStaging = false
+                throw ChromaKeyError.processFailed("恢复旧素材失败，旧文件已保留在 \(replacement.path)。")
+            }
+            throw ChromaKeyError.processFailed(error)
+        }
+    }
+
+    private static func swapDirectories(_ first: URL, _ second: URL) throws {
+        guard renamex_np(first.path, second.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     /// Full chromakey export after user accepted preview settings.
+    @MainActor
     func commitImport(
         staging: ImportStaging,
         settings: ChromaKeySettings,
-        materialType: ClipImportMaterialType = .cat
+        materialType: ClipImportMaterialType = .cat,
+        alignmentReferenceID: String? = nil
     ) async -> PetClip? {
         lastError = nil
         importProgress = ImportProgress(
@@ -351,13 +443,27 @@ final class LibraryStore {
                     clip.tags.append(ClipTag.cursorPrey)
                 }
                 clip.cursorPreySettings = CursorPreySettings()
+            } else {
+                let references = state.clips.filter { !$0.isCursorInteractionMaterial }
+                if let reference = references.first(where: { $0.id == alignmentReferenceID }) ?? references.first,
+                   FirstFrameCalibrationAnalyzer.matches(clip, reference: reference, threshold: state.autoLinkThreshold),
+                   let alignment = try? FirstFrameCalibrationAnalyzer.alignment(for: clip, reference: reference) {
+                    clip.clipScale = alignment.scale
+                    clip.positionOffset = alignment.offset
+                }
             }
 
-            update { s in
+            let previous = state
+            let saveError = update { s in
                 s.clips.append(clip)
                 if s.autoLinkEnabled {
                     TransitionMatcher.rebuildAutoLinks(in: &s)
                 }
+            }
+            if saveError != nil {
+                state = previous
+                discardStaging(staging)
+                return nil
             }
             importProgress = nil
             return clip
@@ -495,10 +601,13 @@ final class LibraryStore {
         }
     }
 
-    /// Increment play count when the engine starts a clip. Does not post libraryDidChange.
+    /// Save play count and move the clip to the front of the playback history.
     func recordPlay(id: String) {
         guard let idx = state.clips.firstIndex(where: { $0.id == id }) else { return }
         state.clips[idx].playCount += 1
+        state.recentPlaybackIDs.removeAll { $0 == id }
+        state.recentPlaybackIDs.insert(id, at: 0)
+        state.recentPlaybackIDs = Array(state.recentPlaybackIDs.prefix(10))
         save()
     }
 

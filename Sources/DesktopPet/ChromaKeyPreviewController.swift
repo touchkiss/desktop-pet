@@ -1,14 +1,24 @@
 import AppKit
+import AVFoundation
 import DesktopPetCore
 
-/// Modal sheet: preview chromakey on sample frames, tune parameters, accept or cancel.
+/// Modal sheet for tuning chroma key with sample frames or whole-clip playback.
 @MainActor
 final class ChromaKeyPreviewController: NSWindowController {
     private let staging: ImportStaging
+    private let rekeyClip: PetClip?
     private var settings: ChromaKeySettings
     private var continuation: CheckedContinuation<ChromaKeyPreviewResult?, Never>?
 
     private let previewStack = NSStackView()
+    private let movieSurface = CheckerboardImageView()
+    private let movieLayer = AVPlayerLayer()
+    private let playbackControls = NSStackView()
+    private let playButton = NSButton()
+    private let progressSlider = NSSlider()
+    private let previewMode = NSSegmentedControl(
+        labels: ["抽帧预览", "整段预览"], trackingMode: .selectOne, target: nil, action: nil
+    )
     private let similaritySlider = NSSlider()
     private let blendSlider = NSSlider()
     private let despillSlider = NSSlider()
@@ -23,16 +33,19 @@ final class ChromaKeyPreviewController: NSWindowController {
         target: nil,
         action: nil
     )
-    private var debounceWork: DispatchWorkItem?
+    private var previewTask: Task<Void, Never>?
     private var previewGeneration = 0
-    private let previewDir: URL
+    private var player: AVPlayer?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var movieDirectory: URL?
+    private var movieDuration: TimeInterval = 0
+    private var lastFrameTime: TimeInterval = 0
 
-    init(staging: ImportStaging, initial: ChromaKeySettings = .default) {
+    init(staging: ImportStaging, initial: ChromaKeySettings = .default, rekeyClip: PetClip? = nil) {
         self.staging = staging
+        self.rekeyClip = rekeyClip
         self.settings = initial.clamped()
-        self.previewDir = AppPaths.supportRoot
-            .appendingPathComponent("preview-cache", isDirectory: true)
-            .appendingPathComponent(staging.clipID, isDirectory: true)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 580),
@@ -40,7 +53,8 @@ final class ChromaKeyPreviewController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = "抠绿幕预览 · \(staging.displayName)"
+        let title = rekeyClip == nil ? "抠绿幕预览" : "重新抠图"
+        window.title = "\(title) · \(staging.displayName)"
         super.init(window: window)
         buildUI()
         refreshValueLabels()
@@ -59,8 +73,10 @@ final class ChromaKeyPreviewController: NSWindowController {
     }
 
     private func finish(_ result: ChromaKeyPreviewResult?) {
-        debounceWork?.cancel()
-        try? FileManager.default.removeItem(at: previewDir)
+        previewTask?.cancel()
+        previewTask = nil
+        previewGeneration += 1
+        clearMovie()
         if let parent = window?.sheetParent {
             parent.endSheet(window!)
         } else {
@@ -86,7 +102,9 @@ final class ChromaKeyPreviewController: NSWindowController {
             root.bottomAnchor.constraint(equalTo: content.bottomAnchor)
         ])
 
-        let hint = NSTextField(wrappingLabelWithString: "拖动滑块调整抠图效果。满意后点「接受并导入」才会导出完整透明帧；点「取消」丢弃本次导入。")
+        let hint = NSTextField(wrappingLabelWithString: rekeyClip == nil
+            ? "拖动滑块调整抠图效果，切到「整段预览」可播放抠绿后的视频。"
+            : "在当前透明视频上清理残留绿幕。已抠除的像素无法恢复，保存后将替换当前片段。")
         hint.textColor = .secondaryLabelColor
         hint.font = .systemFont(ofSize: 11)
         hint.preferredMaxLayoutWidth = 720
@@ -99,17 +117,43 @@ final class ChromaKeyPreviewController: NSWindowController {
         materialLabel.font = .systemFont(ofSize: 12, weight: .medium)
         materialTypeControl.selectedSegment = ClipImportMaterialType.cat.rawValue
         materialTypeControl.setContentHuggingPriority(.required, for: .horizontal)
-        materialRow.addArrangedSubview(materialLabel)
-        materialRow.addArrangedSubview(materialTypeControl)
+        if rekeyClip == nil {
+            materialRow.addArrangedSubview(materialLabel)
+            materialRow.addArrangedSubview(materialTypeControl)
+        }
         materialRow.addArrangedSubview(NSView())
+        previewMode.selectedSegment = 0
+        previewMode.target = self
+        previewMode.action = #selector(previewModeChanged)
+        materialRow.addArrangedSubview(previewMode)
         root.addArrangedSubview(materialRow)
 
         previewStack.orientation = .horizontal
         previewStack.spacing = 12
         previewStack.distribution = .fillEqually
         previewStack.setContentHuggingPriority(.defaultLow, for: .vertical)
-        previewStack.heightAnchor.constraint(equalToConstant: 260).isActive = true
-        root.addArrangedSubview(previewStack)
+        let previewArea = NSView()
+        previewArea.heightAnchor.constraint(equalToConstant: 260).isActive = true
+        root.addArrangedSubview(previewArea)
+        previewArea.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32).isActive = true
+
+        movieSurface.wantsLayer = true
+        movieSurface.layer?.cornerRadius = 8
+        movieSurface.layer?.masksToBounds = true
+        movieSurface.videoLayer = movieLayer
+        movieLayer.videoGravity = .resize
+        movieSurface.isHidden = true
+
+        for view in [previewStack, movieSurface] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            previewArea.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.topAnchor.constraint(equalTo: previewArea.topAnchor),
+                view.bottomAnchor.constraint(equalTo: previewArea.bottomAnchor),
+                view.leadingAnchor.constraint(equalTo: previewArea.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: previewArea.trailingAnchor)
+            ])
+        }
 
         for _ in 0..<3 {
             previewStack.addArrangedSubview(makePreviewSlot(title: "—"))
@@ -125,19 +169,36 @@ final class ChromaKeyPreviewController: NSWindowController {
         statusLabel.textColor = .secondaryLabelColor
         statusRow.addArrangedSubview(spinner)
         statusRow.addArrangedSubview(statusLabel)
-        statusRow.addArrangedSubview(NSView())
         root.addArrangedSubview(statusRow)
+
+        playbackControls.orientation = .horizontal
+        playbackControls.spacing = 10
+        playbackControls.isHidden = true
+        playButton.title = "播放"
+        playButton.bezelStyle = .rounded
+        playButton.target = self
+        playButton.action = #selector(togglePlayback)
+        playButton.setContentHuggingPriority(.required, for: .horizontal)
+        progressSlider.minValue = 0
+        progressSlider.isContinuous = true
+        progressSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
+        progressSlider.target = self
+        progressSlider.action = #selector(seekPlayback)
+        progressSlider.setAccessibilityLabel("预览播放进度")
+        playbackControls.addArrangedSubview(playButton)
+        playbackControls.addArrangedSubview(progressSlider)
+        statusRow.addArrangedSubview(playbackControls)
 
         root.addArrangedSubview(makeSliderRow(
             title: "抠图强度",
-            detail: "越大越容易把边缘连通的绿色当绿幕；主体内部即使偏绿也不会被扣",
+            detail: "调节外围抠图范围。被主体围住的绿幕会按颜色自动识别。",
             slider: similaritySlider,
             valueLabel: similarityValue,
             min: 0.04, max: 0.50, value: settings.similarity
         ))
         root.addArrangedSubview(makeSliderRow(
             title: "边缘羽化",
-            detail: "只柔化轮廓一圈，不会让主体变透明",
+            detail: "柔化主体轮廓和内部抠图边缘。",
             slider: blendSlider,
             valueLabel: blendValue,
             min: 0.0, max: 0.35, value: settings.blend
@@ -158,7 +219,10 @@ final class ChromaKeyPreviewController: NSWindowController {
         let cancel = NSButton(title: "取消", target: self, action: #selector(cancelImport))
         cancel.bezelStyle = .rounded
         cancel.keyEquivalent = "\u{1b}"
-        let accept = NSButton(title: "接受并导入", target: self, action: #selector(acceptImport))
+        let accept = NSButton(
+            title: rekeyClip == nil ? "接受并导入" : "保存并替换",
+            target: self, action: #selector(acceptImport)
+        )
         accept.bezelStyle = .rounded
         accept.keyEquivalent = "\r"
         buttons.addArrangedSubview(reset)
@@ -274,45 +338,83 @@ final class ChromaKeyPreviewController: NSWindowController {
         finish(ChromaKeyPreviewResult(settings: settings, materialType: materialType))
     }
 
-    private func schedulePreview(immediate: Bool) {
-        debounceWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                self?.regeneratePreview()
-            }
-        }
-        debounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (immediate ? 0.05 : 0.28), execute: work)
+    @objc private func previewModeChanged() {
+        let showsMovie = previewMode.selectedSegment == 1
+        previewStack.isHidden = showsMovie
+        movieSurface.isHidden = !showsMovie
+        playbackControls.isHidden = !showsMovie
+        schedulePreview(immediate: true)
     }
 
-    private func regeneratePreview() {
+    private func schedulePreview(immediate: Bool) {
+        previewTask?.cancel()
         previewGeneration += 1
         let generation = previewGeneration
         let settingsSnapshot = settings
         let staging = staging
-        let previewDir = previewDir
+        let rekeyClip = rekeyClip
+        let showsMovie = previewMode.selectedSegment == 1
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("desktop-pet-preview-\(UUID().uuidString)", isDirectory: true)
 
+        clearMovie()
         spinner.startAnimation(nil)
-        statusLabel.stringValue = "正在生成预览…"
+        statusLabel.stringValue = showsMovie ? "正在生成整段预览…" : "正在生成抽帧预览…"
 
-        Task.detached(priority: .userInitiated) {
+        previewTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var keepsMovie = false
+            defer {
+                if !keepsMovie { try? FileManager.default.removeItem(at: directory) }
+            }
             do {
-                let urls = try ChromaKeyProcessor.shared.renderPreviewFrames(
-                    localSourceURL: staging.localSourceURL,
-                    settings: settingsSnapshot,
-                    outputDirectory: previewDir,
-                    duration: staging.duration
-                )
-                let images = urls.compactMap { NSImage(contentsOf: $0) }
-                await MainActor.run {
-                    guard generation == self.previewGeneration else { return }
-                    self.applyPreviewImages(images)
-                    self.spinner.stopAnimation(nil)
-                    self.statusLabel.stringValue = "预览已更新 · 前 / 中 / 后 三帧"
+                if !immediate { try await Task.sleep(nanoseconds: 350_000_000) }
+                try Task.checkCancellation()
+                if showsMovie {
+                    let movie: ChromaKeyProcessor.PreviewMovie
+                    if let rekeyClip {
+                        movie = try await TransparentClipRekeyer.previewMovie(
+                            source: staging.localSourceURL, clip: rekeyClip,
+                            settings: settingsSnapshot, directory: directory
+                        )
+                    } else {
+                        movie = try ChromaKeyProcessor.shared.renderPreviewMovie(
+                            localSourceURL: staging.localSourceURL,
+                            settings: settingsSnapshot, outputDirectory: directory
+                        )
+                    }
+                    try Task.checkCancellation()
+                    keepsMovie = await MainActor.run { [weak self] in
+                        guard let self, generation == self.previewGeneration else { return false }
+                        self.installMovie(movie, directory: directory)
+                        return true
+                    }
+                } else {
+                    let urls: [URL]
+                    if let rekeyClip {
+                        urls = try await TransparentClipRekeyer.previewFrames(
+                            source: staging.localSourceURL, clip: rekeyClip,
+                            settings: settingsSnapshot, directory: directory
+                        )
+                    } else {
+                        urls = try ChromaKeyProcessor.shared.renderPreviewFrames(
+                            localSourceURL: staging.localSourceURL, settings: settingsSnapshot,
+                            outputDirectory: directory, duration: staging.duration
+                        )
+                    }
+                    let images = try urls.map { NSImage(data: try Data(contentsOf: $0)) }
+                    try Task.checkCancellation()
+                    await MainActor.run { [weak self] in
+                        guard let self, generation == self.previewGeneration else { return }
+                        self.applyPreviewImages(images)
+                        self.spinner.stopAnimation(nil)
+                        self.statusLabel.stringValue = "预览已更新 · 前 / 中 / 后三帧"
+                    }
                 }
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run {
-                    guard generation == self.previewGeneration else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, generation == self.previewGeneration else { return }
                     self.spinner.stopAnimation(nil)
                     self.statusLabel.stringValue = "预览失败：\(error.localizedDescription)"
                 }
@@ -320,7 +422,84 @@ final class ChromaKeyPreviewController: NSWindowController {
         }
     }
 
-    private func applyPreviewImages(_ images: [NSImage]) {
+    private func installMovie(_ movie: ChromaKeyProcessor.PreviewMovie, directory: URL) {
+        let player = AVPlayer(url: movie.url)
+        player.isMuted = true
+        self.player = player
+        movieDirectory = directory
+        movieDuration = movie.duration
+        lastFrameTime = movie.duration - movie.frameDuration
+        movieSurface.videoSize = CGSize(width: movie.width, height: movie.height)
+        movieLayer.player = player
+
+        progressSlider.maxValue = movie.duration
+        progressSlider.doubleValue = 0
+        progressSlider.isEnabled = true
+        playButton.isEnabled = true
+
+        let generation = previewGeneration
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 20), queue: .main
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, self.previewGeneration == generation, time.seconds.isFinite else { return }
+                self.progressSlider.doubleValue = time.seconds
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: player.currentItem, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.previewGeneration == generation else { return }
+                self.progressSlider.doubleValue = self.movieDuration
+                self.playButton.title = "重播"
+            }
+        }
+        spinner.stopAnimation(nil)
+        statusLabel.stringValue = "整段预览"
+        playButton.title = "暂停"
+        player.play()
+    }
+
+    private func clearMovie() {
+        if let timeObserver { player?.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        player?.pause()
+        movieLayer.player = nil
+        player = nil
+        if let movieDirectory { try? FileManager.default.removeItem(at: movieDirectory) }
+        movieDirectory = nil
+        playButton.title = "播放"
+        playButton.isEnabled = false
+        progressSlider.doubleValue = 0
+        progressSlider.isEnabled = false
+    }
+
+    @objc private func togglePlayback() {
+        guard let player else { return }
+        if player.rate != 0 {
+            player.pause()
+            playButton.title = "播放"
+        } else {
+            if player.currentTime().seconds >= movieDuration - 0.001 {
+                player.seek(to: .zero)
+            }
+            playButton.title = "暂停"
+            player.play()
+        }
+    }
+
+    @objc private func seekPlayback() {
+        guard let player else { return }
+        player.pause()
+        playButton.title = "播放"
+        let time = CMTime(seconds: min(progressSlider.doubleValue, lastFrameTime), preferredTimescale: 600_000)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func applyPreviewImages(_ images: [NSImage?]) {
         let labels = ["前段", "中段", "后段"]
         let slots = previewStack.arrangedSubviews
         for (i, slot) in slots.enumerated() {
@@ -328,12 +507,37 @@ final class ChromaKeyPreviewController: NSWindowController {
             let checker = stack.arrangedSubviews.first as? CheckerboardImageView
             let label = stack.arrangedSubviews.last as? NSTextField
             label?.stringValue = labels[safe: i] ?? "预览"
-            checker?.image = images[safe: i]
+            checker?.image = images.indices.contains(i) ? images[i] : nil
         }
     }
 }
 
 private final class CheckerboardImageView: NSView {
+    var videoLayer: AVPlayerLayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            if let videoLayer { layer?.addSublayer(videoLayer) }
+            layoutVideo()
+        }
+    }
+
+    var videoSize = CGSize.zero {
+        didSet { layoutVideo() }
+    }
+
+    override func layout() {
+        super.layout()
+        layoutVideo()
+    }
+
+    private func layoutVideo() {
+        guard let videoLayer, videoSize.width > 0, videoSize.height > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.frame = AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
+        CATransaction.commit()
+    }
+
     var image: NSImage? {
         didSet { needsDisplay = true }
     }

@@ -53,66 +53,13 @@ final class ChromaKeyProcessor: @unchecked Sendable {
         let info = try probe(ffmpeg: ffmpeg, url: localSourceURL)
 
         let rawDir = framesDir.deletingLastPathComponent().appendingPathComponent("raw_\(clipID)", isDirectory: true)
-        try? FileManager.default.removeItem(at: rawDir)
-        try FileManager.default.createDirectory(at: rawDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: rawDir) }
-
-        let decodeFilter = settings.decodeFilterGraph(workWidth: workWidth)
-        let rawPattern = rawDir.appendingPathComponent("%05d.png").path
-        try run(ffmpeg: ffmpeg, arguments: [
-            "-y",
-            "-i", localSourceURL.path,
-            "-vf", decodeFilter,
-            "-an",
-            "-start_number", "1",
-            rawPattern
-        ])
-
-        let rawFiles = try FileManager.default.contentsOfDirectory(at: rawDir, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension.lowercased() == "png" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard !rawFiles.isEmpty else { throw ChromaKeyError.noFrames }
-
-        // Pass 1: edge-connected key + collect union subject bounds.
-        var union = EdgeConnectedKeyer.Bounds.empty
-        var keyedURLs: [URL] = []
-        keyedURLs.reserveCapacity(rawFiles.count)
-        for raw in rawFiles {
-            let keyed = rawDir.appendingPathComponent("k_\(raw.lastPathComponent)")
-            let bounds = try EdgeConnectedKeyer.keyPNG(at: raw, outputURL: keyed, settings: settings)
-            if !bounds.isEmpty {
-                union.union(bounds)
-            }
-            keyedURLs.append(keyed)
-        }
-        guard !union.isEmpty else { throw ChromaKeyError.noFrames }
-
-        // Pad a little so edges aren't clipped during motion.
-        let sampleW = imagePixelSize(at: keyedURLs[0])?.0 ?? workWidth
-        let sampleH = imagePixelSize(at: keyedURLs[0])?.1 ?? workWidth
-        let pad = max(4, Int(Double(max(union.width, union.height)) * 0.04))
-        let crop = union.padded(by: pad, width: sampleW, height: sampleH)
-
-        // Pass 2: crop to subject + normalize size across clips.
-        var outSize = (width: targetSubjectSize, height: targetSubjectSize)
-        for (idx, keyed) in keyedURLs.enumerated() {
-            let out = framesDir.appendingPathComponent(String(format: "%05d.png", idx + 1))
-            outSize = try EdgeConnectedKeyer.cropAndNormalizePNG(
-                at: keyed,
-                outputURL: out,
-                crop: crop,
-                targetMaxSide: targetSubjectSize
-            )
-        }
-
-        let frameCount = keyedURLs.count
-        let firstURL = AppPaths.frameURL(clipID: clipID, index: 1)
-        let lastURL = AppPaths.frameURL(clipID: clipID, index: frameCount)
-
-        guard FileManager.default.fileExists(atPath: firstURL.path),
-              FileManager.default.fileExists(atPath: lastURL.path) else {
-            throw ChromaKeyError.noFrames
-        }
+        let rendered = try renderKeyedFrames(
+            ffmpeg: ffmpeg, source: localSourceURL, settings: settings,
+            outputDirectory: framesDir, workingDirectory: rawDir
+        )
+        let frameCount = rendered.urls.count
+        let firstURL = rendered.urls[0]
+        let lastURL = rendered.urls[frameCount - 1]
 
         let firstFP = try FrameFingerprint.make(from: firstURL)
         let lastFP = try FrameFingerprint.make(from: lastURL)
@@ -123,8 +70,8 @@ final class ChromaKeyProcessor: @unchecked Sendable {
             sourcePath: localSourceURL.path,
             frameCount: frameCount,
             fps: info.fps > 0 ? info.fps : 24,
-            displayWidth: outSize.width,
-            displayHeight: outSize.height,
+            displayWidth: rendered.size.width,
+            displayHeight: rendered.size.height,
             firstFingerprint: firstFP,
             lastFingerprint: lastFP,
             nextClipIDs: [],
@@ -132,6 +79,94 @@ final class ChromaKeyProcessor: @unchecked Sendable {
         )
         try ClipMediaMigration.convert(clip, keepBackup: false)
         return clip
+    }
+
+    struct PreviewMovie: Sendable {
+        let url: URL
+        let duration: TimeInterval
+        let frameDuration: TimeInterval
+        let width: Int
+        let height: Int
+    }
+
+    /// Uses the same key and crop as the final import without publishing a library clip.
+    func renderPreviewMovie(
+        localSourceURL: URL,
+        settings: ChromaKeySettings,
+        outputDirectory: URL
+    ) throws -> PreviewMovie {
+        try Task.checkCancellation()
+        guard let ffmpeg = FFmpegLocator.resolve() else {
+            throw ChromaKeyError.ffmpegMissing
+        }
+        let info = try probe(ffmpeg: ffmpeg, url: localSourceURL)
+        let fps = info.fps > 0 ? info.fps : 24
+        let workingDirectory = outputDirectory.appendingPathComponent("raw", isDirectory: true)
+        let framesDirectory = outputDirectory.appendingPathComponent("frames", isDirectory: true)
+        try FileManager.default.createDirectory(at: framesDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: framesDirectory) }
+        let rendered = try renderKeyedFrames(
+            ffmpeg: ffmpeg, source: localSourceURL, settings: settings,
+            outputDirectory: framesDirectory, workingDirectory: workingDirectory
+        )
+        try Task.checkCancellation()
+        let url = outputDirectory.appendingPathComponent("preview.mov")
+        try AlphaVideoEncoder.encode(frameURLs: rendered.urls, fps: fps, outputURL: url)
+        return PreviewMovie(
+            url: url, duration: Double(rendered.urls.count) / fps, frameDuration: 1 / fps,
+            width: rendered.size.width, height: rendered.size.height
+        )
+    }
+
+    private func renderKeyedFrames(
+        ffmpeg: String,
+        source: URL,
+        settings: ChromaKeySettings,
+        outputDirectory: URL,
+        workingDirectory: URL
+    ) throws -> (urls: [URL], size: (width: Int, height: Int)) {
+        try Task.checkCancellation()
+        try? FileManager.default.removeItem(at: workingDirectory)
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+
+        try run(ffmpeg: ffmpeg, arguments: [
+            "-nostdin", "-loglevel", "error", "-y", "-i", source.path,
+            "-vf", settings.decodeFilterGraph(workWidth: workWidth),
+            "-an", "-start_number", "1", workingDirectory.appendingPathComponent("%05d.png").path
+        ])
+
+        let rawFrames = try FileManager.default.contentsOfDirectory(
+            at: workingDirectory, includingPropertiesForKeys: nil
+        )
+            .filter { $0.pathExtension.lowercased() == "png" }
+            .sorted { $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedAscending }
+        guard let firstFrame = rawFrames.first else { throw ChromaKeyError.noFrames }
+
+        var union = EdgeConnectedKeyer.Bounds.empty
+        for frame in rawFrames {
+            try Task.checkCancellation()
+            let bounds = try EdgeConnectedKeyer.keyPNG(at: frame, settings: settings)
+            union.union(bounds)
+        }
+        guard !union.isEmpty else { throw ChromaKeyError.noFrames }
+
+        // Use a single crop over the entire clip to keep the subject steady in motion.
+        let (sampleWidth, sampleHeight) = imagePixelSize(at: firstFrame) ?? (workWidth, workWidth)
+        let pad = max(4, Int(Double(max(union.width, union.height)) * 0.04))
+        let crop = union.padded(by: pad, width: sampleWidth, height: sampleHeight)
+        var size = (width: targetSubjectSize, height: targetSubjectSize)
+        var outputFrames: [URL] = []
+        outputFrames.reserveCapacity(rawFrames.count)
+        for frame in rawFrames {
+            try Task.checkCancellation()
+            let output = outputDirectory.appendingPathComponent(frame.lastPathComponent)
+            size = try EdgeConnectedKeyer.cropAndNormalizePNG(
+                at: frame, outputURL: output, crop: crop, targetMaxSide: targetSubjectSize
+            )
+            outputFrames.append(output)
+        }
+        return (outputFrames, size)
     }
 
     /// Fast preview: key a few sample frames with the given settings.
@@ -158,6 +193,7 @@ final class ChromaKeyProcessor: @unchecked Sendable {
 
         var outputs: [URL] = []
         for sample in samples {
+            try Task.checkCancellation()
             let raw = outputDirectory.appendingPathComponent("raw_\(sample.name)")
             let out = outputDirectory.appendingPathComponent(sample.name)
             try run(ffmpeg: ffmpeg, arguments: [
@@ -306,11 +342,23 @@ final class ChromaKeyProcessor: @unchecked Sendable {
     }
 
     private func runCapturing(executable: String, arguments: [String], allowFailure: Bool) throws -> Captured {
+        try Task.checkCancellation()
+        let logs = FileManager.default.temporaryDirectory
+            .appendingPathComponent("desktop-pet-ffmpeg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logs) }
+        let stdoutURL = logs.appendingPathComponent("stdout")
+        let stderrURL = logs.appendingPathComponent("stderr")
+        try Data().write(to: stdoutURL)
+        try Data().write(to: stderrURL)
+        let out = try FileHandle(forWritingTo: stdoutURL)
+        defer { try? out.close() }
+        let err = try FileHandle(forWritingTo: stderrURL)
+        defer { try? err.close() }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        let out = Pipe()
-        let err = Pipe()
         process.standardOutput = out
         process.standardError = err
         do {
@@ -318,9 +366,18 @@ final class ChromaKeyProcessor: @unchecked Sendable {
         } catch {
             throw ChromaKeyError.processFailed(error.localizedDescription)
         }
-        process.waitUntilExit()
-        let stdout = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let stderr = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        // Files allow FFmpeg to finish or receive cancellation even with verbose diagnostics.
+        while process.isRunning {
+            if Task.isCancelled {
+                process.terminate()
+                process.waitUntilExit()
+                throw CancellationError()
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        try Task.checkCancellation()
+        let stdout = String(data: try Data(contentsOf: stdoutURL), encoding: .utf8) ?? ""
+        let stderr = String(data: try Data(contentsOf: stderrURL), encoding: .utf8) ?? ""
         if !allowFailure && process.terminationStatus != 0 {
             throw ChromaKeyError.processFailed(stderr.isEmpty ? stdout : stderr)
         }

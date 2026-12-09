@@ -4,7 +4,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 @MainActor
-final class LibraryWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class LibraryWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSMenuDelegate {
     private struct SettingsErrorAlert: Equatable {
         let title: String
         let message: String
@@ -15,6 +15,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
     var changeVisibilityShortcut: ((VisibilityShortcut?) -> String?)?
 
     private let table = NSTableView()
+    private let recentPlayback = NSPopUpButton(frame: .zero, pullsDown: true)
     private let detail = DetailPanel()
     private lazy var batchCalibration = ClipBatchCalibrationController(store: store)
     private let countLabel = NSTextField(labelWithString: "共 0 个片段")
@@ -191,10 +192,14 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         menu.addItem(rebuildLinksButton)
         let settings = NSButton(title: "设置", target: self, action: #selector(showSettings))
         settings.toolTip = "全局设置"
+        recentPlayback.addItem(withTitle: "最近播放")
+        recentPlayback.menu?.delegate = self
+        recentPlayback.toolTip = "定位到最近播放的片段"
         countLabel.font = .systemFont(ofSize: 12, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
         row.addArrangedSubview(addBtn)
         row.addArrangedSubview(playSelectedButton)
+        row.addArrangedSubview(recentPlayback)
         row.addArrangedSubview(more)
         row.addArrangedSubview(settings)
         row.addArrangedSubview(NSView())
@@ -217,6 +222,30 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
             bar.heightAnchor.constraint(equalToConstant: 52)
         ])
         return bar
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === recentPlayback.menu else { return }
+        while menu.items.count > 1 { menu.removeItem(at: 1) }
+        for id in store.state.recentPlaybackIDs {
+            guard let index = store.state.clips.firstIndex(where: { $0.id == id }) else { continue }
+            let clip = store.state.clips[index]
+            let item = menu.addItem(
+                withTitle: clip.displayTitle(indexInLibrary: index),
+                action: #selector(locateRecentClip(_:)), keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = id
+            if engine.currentClipID == id { item.state = .on }
+        }
+        if menu.items.count == 1 {
+            menu.addItem(withTitle: "暂无播放记录", action: nil, keyEquivalent: "")
+        }
+    }
+
+    @objc private func locateRecentClip(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        selectClip(id: id)
     }
 
     @objc private func showSettings() {
@@ -381,6 +410,9 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
             self.store.renameClip(id: clipID, to: newName)
             NotificationCenter.default.post(name: .libraryDidChange, object: nil)
             self.reload(preservingSelection: true)
+        }
+        detail.onRekey = { [weak self] clipID in
+            self?.rekeyClip(id: clipID)
         }
         detail.onToggleTag = { [weak self] clipID, tag in
             guard let self else { return }
@@ -931,7 +963,8 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
                     if let clip = await self.store.commitImport(
                         staging: staging,
                         settings: previewResult.settings,
-                        materialType: previewResult.materialType
+                        materialType: previewResult.materialType,
+                        alignmentReferenceID: self.globalReference?.id
                     ) {
                         importedCount += 1
                         lastID = clip.id
@@ -983,6 +1016,38 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
         store.removeClips(ids: selected.map(\.id))
         NotificationCenter.default.post(name: .libraryDidChange, object: nil)
         reload()
+    }
+
+    private func rekeyClip(id: String) {
+        guard !isImporting, let clip = store.clip(id: id), let window, window.attachedSheet == nil else { return }
+        isImporting = true
+        Task { @MainActor in
+            defer {
+                isImporting = false
+                updateImportOverlay()
+            }
+            do {
+                let staging = try store.prepareRekey(clip: clip)
+                let preview = ChromaKeyPreviewController(staging: staging.preview, rekeyClip: clip)
+                guard let result = await preview.runModal(for: window) else {
+                    store.discardStaging(staging.preview)
+                    return
+                }
+                store.importProgress = ImportProgress(
+                    clipName: clip.name, fraction: 0.2, message: "正在重新抠图…"
+                )
+                updateImportOverlay()
+                try await store.commitRekey(staging: staging, settings: result.settings)
+                NotificationCenter.default.post(name: .clipMediaDidChange, object: id)
+                NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+                selectClip(id: id)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "重新抠图失败"
+                alert.informativeText = error.localizedDescription
+                alert.beginSheetModal(for: window) { _ in }
+            }
+        }
     }
 
     @objc private func exportSelectedClip() {
@@ -1455,6 +1520,7 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
     var onPositionOffsetChanged: ((String, ClipPositionOffset) -> Void)?
     var onToggleNext: ((String, String, Bool) -> Void)?
     var onRename: ((String, String) -> Void)?
+    var onRekey: ((String) -> Void)?
     var onToggleTag: ((String, String) -> Void)?
     var onToggleCursorPrey: ((String, Bool) -> Void)?
     var onToggleCursorInteraction: ((String, Bool) -> Void)?
@@ -1620,7 +1686,15 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
         let renameBtn = NSButton(title: "重命名…", target: self, action: #selector(renameCurrent))
         renameBtn.bezelStyle = .rounded
         renameBtn.identifier = NSUserInterfaceItemIdentifier(clip.id)
-        stack.addArrangedSubview(renameBtn)
+        let rekey = NSButton(title: "重新抠图…", target: self, action: #selector(rekeyCurrent))
+        rekey.bezelStyle = .rounded
+        rekey.identifier = NSUserInterfaceItemIdentifier(clip.id)
+        rekey.isEnabled = ClipMedia.hasMovie(id: clip.id)
+        if !rekey.isEnabled { rekey.toolTip = "透明 HEVC 素材准备好后可以重新抠图" }
+        let actions = NSStackView(views: [renameBtn, rekey])
+        actions.orientation = .horizontal
+        actions.spacing = 8
+        stack.addArrangedSubview(actions)
 
         let pettingToggle = NSButton(
             checkboxWithTitle: "被摸反应片段（点按猫咪时播放）",
@@ -1717,6 +1791,11 @@ final class DetailPanel: NSView, NSTextFieldDelegate {
             row.addArrangedSubview(NSView())
             stack.addArrangedSubview(row)
         }
+    }
+
+    @objc private func rekeyCurrent(_ sender: NSButton) {
+        guard let clipID = sender.identifier?.rawValue else { return }
+        onRekey?(clipID)
     }
 
     private func appendCursorPreyEditor(clip: PetClip) {

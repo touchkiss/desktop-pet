@@ -208,6 +208,12 @@ final class PetWindowController: NSWindowController {
         )
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(clipMediaChanged(_:)),
+            name: .clipMediaDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(libraryChanged),
             name: .petPresentationDidChange,
             object: nil
@@ -563,10 +569,17 @@ final class PetWindowController: NSWindowController {
         applyWindowFlags()
         refreshFrame()
     }
+
+    @objc private func clipMediaChanged(_ notification: Notification) {
+        if let cachedID = frameCache?.clipID, cachedID == notification.object as? String {
+            frameCache = nil
+        }
+    }
 }
 
 extension Notification.Name {
     static let libraryDidChange = Notification.Name("DesktopPet.libraryDidChange")
+    static let clipMediaDidChange = Notification.Name("DesktopPet.clipMediaDidChange")
     static let playbackDidChange = Notification.Name("DesktopPet.playbackDidChange")
     static let petPositionDidChange = Notification.Name("DesktopPet.petPositionDidChange")
     static let petPresentationDidChange = Notification.Name("DesktopPet.petPresentationDidChange")

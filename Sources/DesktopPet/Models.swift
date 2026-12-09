@@ -57,7 +57,7 @@ struct CursorPreySettings: Codable, Equatable, Hashable {
     }
 }
 
-struct PetClip: Codable, Identifiable, Equatable, Hashable {
+struct PetClip: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var name: String
     var sourcePath: String
@@ -223,6 +223,7 @@ struct LibraryState: Codable {
     var autoLinkEnabled: Bool
     /// If non-empty, playback only cycles through these clip IDs (in order for sequential).
     var activeQueue: [String]
+    var recentPlaybackIDs: [String] = []
     var randomEffects = RandomTeleportEffects.all
     var teleportEnabled: Bool
     var teleportFrequency: Double
@@ -261,7 +262,7 @@ struct LibraryState: Codable {
         case preventIdleDisplaySleep
         case manicIdleDelayStorage = "manicIdleDelay"
         case manicScale
-        case autoLinkThreshold, autoLinkEnabled, activeQueue
+        case autoLinkThreshold, autoLinkEnabled, activeQueue, recentPlaybackIDs
         case randomEffects, teleportEnabled, teleportFrequency, cursorNudgeEnabled, reminderMessages
     }
 
@@ -324,6 +325,12 @@ struct LibraryState: Codable {
         autoLinkThreshold = try c.decode(Double.self, forKey: .autoLinkThreshold)
         autoLinkEnabled = try c.decode(Bool.self, forKey: .autoLinkEnabled)
         activeQueue = try c.decodeIfPresent([String].self, forKey: .activeQueue) ?? []
+        let storedHistory = try c.decodeIfPresent([String].self, forKey: .recentPlaybackIDs) ?? []
+        let clipIDs = Set(clips.map(\.id))
+        var seen = Set<String>()
+        recentPlaybackIDs = Array(storedHistory.filter {
+            clipIDs.contains($0) && seen.insert($0).inserted
+        }.prefix(10))
         randomEffects = try c.decodeIfPresent(RandomTeleportEffects.self, forKey: .randomEffects) ?? .all
         teleportEnabled = try c.decodeIfPresent(Bool.self, forKey: .teleportEnabled) ?? false
         teleportFrequency = try c.decodeIfPresent(Double.self, forKey: .teleportFrequency) ?? 0.5

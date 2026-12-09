@@ -237,8 +237,7 @@ final class ClipCalibrationView: NSStackView {
     @objc private func alignFirstFrame() {
         guard !alignButton.isHidden, let current, let reference else { return }
         do {
-            let source = try FirstFrameCalibrationAnalyzer.silhouette(for: reference)
-            guard let alignment = try FirstFrameCalibrationAnalyzer.alignment(for: current, reference: reference, shape: source) else {
+            guard let alignment = try FirstFrameCalibrationAnalyzer.alignment(for: current, reference: reference) else {
                 statusLabel.stringValue = "对齐所需的倍率或偏移超出范围。"
                 statusLabel.isHidden = false
                 return

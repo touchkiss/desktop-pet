@@ -64,6 +64,64 @@ final class ClipPositionCalibrationTests: XCTestCase {
     }
 
     @MainActor
+    func testImportSavesAlignmentOnlyForSimilarCatClips() async throws {
+        guard let ffmpeg = FFmpegLocator.resolve() else { throw XCTSkip("视频导入测试需要 ffmpeg") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let video = directory.appendingPathComponent("subject.mov")
+        let generator = Process()
+        generator.executableURL = URL(fileURLWithPath: ffmpeg)
+        generator.arguments = [
+            "-v", "error", "-f", "lavfi", "-i", "color=c=0x00C107:s=128x128:r=24",
+            "-vf", "drawbox=x=32:y=25:w=64:h=78:color=white:t=fill",
+            "-frames:v", "3", "-c:v", "mpeg4", video.path
+        ]
+        try generator.run()
+        generator.waitUntilExit()
+        XCTAssertEqual(generator.terminationStatus, 0)
+
+        let libraryURL = directory.appendingPathComponent("library.json")
+        let store = LibraryStore(libraryURL: libraryURL)
+        var imports: [ImportStaging] = []
+        defer { imports.forEach(store.discardStaging) }
+        func importClip(as type: ClipImportMaterialType = .cat, referenceID: String? = nil) async throws -> PetClip {
+            let staging = try store.prepareStaging(from: video)
+            imports.append(staging)
+            let imported = await store.commitImport(
+                staging: staging, settings: .default, materialType: type, alignmentReferenceID: referenceID
+            )
+            return try XCTUnwrap(imported, store.lastError ?? "导入失败")
+        }
+
+        let reference = try await importClip()
+        XCTAssertEqual(reference.clipScale, 1)
+        XCTAssertEqual(reference.positionOffset, .zero)
+        let offset = ClipPositionOffset(x: 7, y: -12)
+        XCTAssertNil(store.setClipAlignment(clipID: reference.id, scale: 1.2, offset: offset))
+
+        let target = try await importClip()
+        XCTAssertEqual(target.clipScale, 1.2, accuracy: 0.0001)
+        XCTAssertEqual(target.positionOffset, offset)
+        let loaded = LibraryStore(libraryURL: libraryURL)
+        XCTAssertEqual(loaded.clip(id: target.id)?.clipScale, target.clipScale)
+        XCTAssertEqual(loaded.clip(id: target.id)?.positionOffset, target.positionOffset)
+
+        let prey = try await importClip(as: .cursorPrey)
+        XCTAssertEqual(prey.clipScale, 1)
+        XCTAssertEqual(prey.positionOffset, .zero)
+
+        XCTAssertNil(store.update { $0.clips[0].firstFingerprint = [] })
+        let mismatch = try await importClip()
+        XCTAssertEqual(mismatch.clipScale, 1)
+        XCTAssertEqual(mismatch.positionOffset, .zero)
+
+        let explicitReference = try await importClip(referenceID: target.id)
+        XCTAssertEqual(explicitReference.clipScale, target.clipScale, accuracy: 0.0001)
+        XCTAssertEqual(explicitReference.positionOffset, target.positionOffset)
+    }
+
+    @MainActor
     func testGlobalBatchAppliesBothValuesAndProtectsLaterEdits() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

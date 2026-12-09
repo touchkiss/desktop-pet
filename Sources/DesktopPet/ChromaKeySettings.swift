@@ -7,7 +7,7 @@ struct ChromaKeySettings: Equatable, Sendable {
     var keyHex: String
     /// How aggressively green is treated as background. Higher = stronger key. Range ~0.05...0.55
     var similarity: Double
-    /// Edge softness for border-connected green. Higher = softer fringe. Range ~0...0.4
+    /// Edge softness around keyed green. Higher = softer fringe. Range ~0...0.4
     var blend: Double
     /// Green spill removal strength on subject edges. Range ~0...0.9
     var despillMix: Double
@@ -28,8 +28,7 @@ struct ChromaKeySettings: Equatable, Sendable {
         )
     }
 
-    /// Decode-only filter: extract RGBA frames; edge-connected key runs in Swift afterwards
-    /// so subject interiors are never punched through.
+    /// Decode-only filter: extract RGBA frames for keying in Swift.
     func decodeFilterGraph(workWidth: Int) -> String {
         [
             "format=rgba",
@@ -44,6 +43,12 @@ struct ImportStaging: Sendable {
     let localSourceURL: URL
     let clipDirectory: URL
     let duration: TimeInterval
+}
+
+struct RekeyStaging: Sendable {
+    let preview: ImportStaging
+    let clip: PetClip
+    let originalDirectory: URL
 }
 
 struct ChromaKeyPreviewResult: Sendable {

@@ -86,9 +86,11 @@ enum AlphaVideoEncoder {
         var sourceAlphaRanges: [Int: AlphaRange] = [:]
         do {
             for (index, url) in frameURLs.enumerated() {
+                try Task.checkCancellation()
                 try autoreleasepool {
                     let deadline = Date().addingTimeInterval(timeout)
                     while !input.isReadyForMoreMediaData {
+                        try Task.checkCancellation()
                         guard writer.status == .writing else {
                             throw writer.error ?? EncodingError.failed("视频编码器意外停止。")
                         }
