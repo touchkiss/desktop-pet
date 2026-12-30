@@ -75,6 +75,8 @@ enum FFmpegLocator {
 
 final class LibraryStore {
     private let libraryURL: URL
+    private let playbackSaveInterval: TimeInterval
+    private var playbackSaveTimer: Timer?
     private(set) var state: LibraryState
     var importProgress: ImportProgress?
     var lastError: String?
@@ -92,7 +94,8 @@ final class LibraryStore {
         return d
     }()
 
-    init(libraryURL: URL = AppPaths.libraryURL) {
+    init(libraryURL: URL = AppPaths.libraryURL, playbackSaveInterval: TimeInterval = 300) {
+        self.playbackSaveInterval = playbackSaveInterval
         self.libraryURL = libraryURL
         if let data = try? Data(contentsOf: libraryURL),
            let loaded = try? decoder.decode(LibraryState.self, from: data) {
@@ -127,6 +130,8 @@ final class LibraryStore {
         do {
             let data = try encoder.encode(state)
             try data.write(to: libraryURL, options: .atomic)
+            playbackSaveTimer?.invalidate()
+            playbackSaveTimer = nil
             return nil
         } catch {
             let saveError = "保存失败: \(error.localizedDescription)"
@@ -608,7 +613,25 @@ final class LibraryStore {
         state.recentPlaybackIDs.removeAll { $0 == id }
         state.recentPlaybackIDs.insert(id, at: 0)
         state.recentPlaybackIDs = Array(state.recentPlaybackIDs.prefix(10))
-        save()
+        // Anchor the deadline to the first change so continuous playback also flushes.
+        guard playbackSaveTimer == nil else { return }
+        let timer = Timer(timeInterval: playbackSaveInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.flushPlaybackHistory()
+        }
+        playbackSaveTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func flushPlaybackHistory() {
+        guard playbackSaveTimer != nil else { return }
+        if let error = save() {
+            NSLog("DesktopPet playback save failed: %@", error)
+        }
+    }
+
+    deinit {
+        playbackSaveTimer?.invalidate()
     }
 
     /// Turn hash-like filenames into "猫猫 N".

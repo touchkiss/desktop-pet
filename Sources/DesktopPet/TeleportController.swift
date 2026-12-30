@@ -221,6 +221,9 @@ final class TeleportController {
             return
         }
         // The trip owns window geometry until finishTrip / cancel.
+        NSLog("DesktopPet teleport start autonomous=%d vanish=%@ appear=%@ frame=%ld",
+              provenance.isAutonomous ? 1 : 0, String(describing: vanish), String(describing: appear),
+              engine.currentFrameIndex)
         tripProvenance = provenance
         pet.beginTeleportGeometryFreeze()
         vanishStyle = vanish
@@ -290,7 +293,11 @@ final class TeleportController {
         }
 
         let isSummon = tripProvenance == .explicit && pendingMode == .cursorNudge
-        let pause = isSummon ? 0 : TeleportMath.hiddenDuration(frequency: store.state.teleportFrequency)
+        let pause = isSummon ? 0 : TeleportMath.hiddenDuration(
+            frequency: store.state.teleportFrequency,
+            vanish: vanishStyle,
+            appear: appearStyle
+        )
         if middleThisTrip != .none {
             // The bridge occupies the tail of the hidden pause: silence
             // first, then it flies and its arrival triggers the appear.
@@ -315,13 +322,17 @@ final class TeleportController {
         }
         let fromRect = pet.currentPetFrame()
         let toRect = CGRect(origin: destination, size: fromRect.size)
-        pet.setPetHiddenForTeleport(true)
-        pet.movePetForTeleport(to: destination)
-        swarm.play(fromRect: fromRect, toRect: toRect, snapshot: snapshot) { [weak self] in
+        let staged = swarm.play(fromRect: fromRect, toRect: toRect, snapshot: snapshot) { [weak self] in
             guard let self, self.phase == .vanishing else { return }
             self.phase = .appearing
             self.prepareLandingPresentation(.immediate)
         }
+        guard staged else {
+            enterHidden()
+            return
+        }
+        pet.setPetHiddenForTeleport(true)
+        pet.movePetForTeleport(to: destination)
     }
 
     private func launchMiddle() {
@@ -633,6 +644,7 @@ final class TeleportController {
 
     private func finishTrip() {
         guard phase == .appearing else { return }
+        NSLog("DesktopPet teleport finished")
         if pendingMode == .cursorNudge, !suppressReminderThisTrip {
             let text: String?
             if let arrivalMessage {
@@ -656,6 +668,7 @@ final class TeleportController {
     }
 
     private func cancelInFlight(reschedule: Bool) {
+        if phase != .idle { NSLog("DesktopPet teleport cancelled") }
         hiddenWork?.cancel()
         hiddenWork = nil
         streak.cancel()

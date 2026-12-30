@@ -59,8 +59,9 @@ final class AlphaVideoPlayback: NSObject {
     private var seekTargetTime: TimeInterval = 0
     private var generation = 0
     private var shouldPlay = false
-    private var output: AVPlayerItemVideoOutput?
+    private weak var output: AVPlayerItemVideoOutput?
     private var lastSnapshot: NSImage?
+    private var loggedSnapshotFallback = false
     private let imageContext = CIContext(options: [.cacheIntermediates: false])
 
     func playbackTime(for id: String) -> TimeInterval? {
@@ -173,6 +174,7 @@ final class AlphaVideoPlayback: NSObject {
         }
         guard let player else { return false }
         if player.currentItem?.status == .failed {
+            NSLog("DesktopPet playback failed clip=%@ revision=%ld", id, generation)
             stop()
             return false
         }
@@ -191,7 +193,8 @@ final class AlphaVideoPlayback: NSObject {
         readinessObservation = nil
         player?.pause()
         player?.currentItem?.cancelPendingSeeks()
-        removeOutput()
+        NSLog("DesktopPet playback handoff clip=%@ next=%@ revision=%ld", id ?? "-", nextID, generation)
+        forgetSnapshot()
         if let outgoingLayer, layer.animation(forKey: "clipFade") != nil {
             // A rapid skip can interrupt a dissolve. Keep its more visible frame.
             let oldOpacity = outgoingLayer.presentation()?.opacity ?? 1
@@ -270,8 +273,8 @@ final class AlphaVideoPlayback: NSObject {
         outgoingTailID = nil
     }
 
-    private func removeOutput() {
-        if let output { player?.currentItem?.remove(output) }
+    private func forgetSnapshot() {
+        loggedSnapshotFallback = false
         output = nil
         lastSnapshot = nil
     }
@@ -279,7 +282,7 @@ final class AlphaVideoPlayback: NSObject {
     private func installItem(url: URL) {
         generation += 1
         isSeeking = false
-        removeOutput()
+        forgetSnapshot()
         player?.currentItem?.cancelPendingSeeks()
         if player == nil {
             let player = playerFactory()
@@ -290,14 +293,25 @@ final class AlphaVideoPlayback: NSObject {
             playerCreatedAt = uptime()
             layer.player = player
         }
-        player?.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item = AVPlayerItem(url: url)
+        // Configure the desktop surface before AVPlayer starts decoding. The item
+        // owns its output through crossfades, including while its last frame is held.
+        if holdsFrameBetweenClips {
+            let capture = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            item.add(capture)
+            output = capture
+            NSLog("DesktopPet playback install clip=%@ revision=%ld", id ?? "-", generation)
+        }
+        player?.replaceCurrentItem(with: item)
     }
 
     private func seek(to seconds: TimeInterval) {
         guard let player else { return }
         generation += 1
         let revision = generation
-        removeOutput()
+        lastSnapshot = nil
         player.currentItem?.cancelPendingSeeks()
         isSeeking = true
         seekTargetTime = seconds
@@ -321,9 +335,14 @@ final class AlphaVideoPlayback: NSObject {
         isSeeking = false
         player?.pause()
         player?.currentItem?.cancelPendingSeeks()
-        removeOutput()
+        if holdsFrameBetweenClips, player != nil {
+            NSLog("DesktopPet playback release revision=%ld", generation)
+        }
+        let retiredItem = player?.currentItem
         layer.player = nil
         player?.replaceCurrentItem(with: nil)
+        if let output { retiredItem?.remove(output) }
+        forgetSnapshot()
         player = nil
     }
 
@@ -342,13 +361,6 @@ final class AlphaVideoPlayback: NSObject {
 
     func snapshot() -> NSImage? {
         guard let id, !isSuspended, let player else { return nil }
-        if output == nil, let item = player.currentItem {
-            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-            ])
-            item.add(output)
-            self.output = output
-        }
         if let buffer = output?.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil) {
             let image = CIImage(cvPixelBuffer: buffer)
             if let cg = imageContext.createCGImage(image, from: image.extent) {
@@ -356,6 +368,10 @@ final class AlphaVideoPlayback: NSObject {
             }
         }
         if let lastSnapshot { return lastSnapshot }
+        if !loggedSnapshotFallback {
+            loggedSnapshotFallback = true
+            NSLog("DesktopPet snapshot fallback clip=%@ frame=%ld", id, previousFrame)
+        }
         let fallback = ClipMedia.image(id: id, index: max(1, previousFrame), fps: fps)
         lastSnapshot = fallback
         return fallback

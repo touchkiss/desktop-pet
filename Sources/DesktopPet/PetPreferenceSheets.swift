@@ -11,7 +11,6 @@ extension TeleportEffectStyle {
         case .smear: return "拉丝"
         case .scanline: return "扫描线"
         case .ink: return "墨滴"
-        case .develop: return "显影"
         case .swarm: return "像素洪流"
         }
     }

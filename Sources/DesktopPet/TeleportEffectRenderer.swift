@@ -161,12 +161,11 @@ final class TeleportEffectRenderer {
         switch style {
         case .particles: thanosAsh(vanish: true, onPet: onPet, direction: direction, completion: completion)
         case .beam: lightBeam(vanish: true, onPet: onPet, completion: completion)
-        case .blink: flashBlink(vanish: true, onPet: onPet, direction: direction, completion: completion)
+        case .blink: blink(vanish: true, onPet: onPet, completion: completion)
         case .pixel: pixelate(vanish: true, onPet: onPet, completion: completion)
         case .smear: smear(vanish: true, onPet: onPet, direction: direction, completion: completion)
         case .scanline: scanline(vanish: true, onPet: onPet, completion: completion)
         case .ink: inkBloom(vanish: true, onPet: onPet, completion: completion)
-        case .develop: develop(vanish: true, onPet: onPet, completion: completion)
         // Swarm is a whole-trip effect handled by TileSwarmRenderer; the
         // controller branches before reaching this pipeline. Defensive
         // fallback so the switch stays exhaustive.
@@ -184,12 +183,11 @@ final class TeleportEffectRenderer {
         switch style {
         case .particles: thanosAsh(vanish: false, onPet: onPet, direction: direction, completion: completion)
         case .beam: lightBeam(vanish: false, onPet: onPet, completion: completion)
-        case .blink: flashBlink(vanish: false, onPet: onPet, direction: direction, completion: completion)
+        case .blink: blink(vanish: false, onPet: onPet, completion: completion)
         case .pixel: pixelate(vanish: false, onPet: onPet, completion: completion)
         case .smear: smear(vanish: false, onPet: onPet, direction: direction, completion: completion)
         case .scanline: scanline(vanish: false, onPet: onPet, completion: completion)
         case .ink: inkBloom(vanish: false, onPet: onPet, completion: completion)
-        case .develop: develop(vanish: false, onPet: onPet, completion: completion)
         // Same defensive fallback as playVanish — swarm never routes here.
         case .swarm: pixelate(vanish: false, onPet: onPet, completion: completion)
         }
@@ -299,7 +297,7 @@ final class TeleportEffectRenderer {
     private func smear(vanish: Bool, onPet: NSView, direction: CGVector?, completion: @escaping () -> Void) {
         // The cat stretches into a motion-blurred streak of itself along
         // the travel direction and snaps away; arrival plays it backwards
-        // with an overshoot. Move-style: bridges pair with it.
+        // with an overshoot.
         let duration: CFTimeInterval = 0.55
         beginEffect(onPet: onPet, padding: 150, fallback: completion) { [weak self] snap in
             self?.runSmear(vanish: vanish, onPet: onPet, snapshot: snap, direction: direction, duration: duration, completion: completion)
@@ -519,28 +517,29 @@ final class TeleportEffectRenderer {
     }
 
     private func scanline(vanish: Bool, onPet: NSView, completion: @escaping () -> Void) {
-        // A bright line sweeps top-to-bottom: erasing the cat on vanish,
-        // printing it line by line on appear — scanner / SSTV feel.
         let duration: CFTimeInterval = 1.1
+        let sweepDelay = duration * 0.08
+        let sweepDuration = duration * 0.85
+        if vanish {
+            guard let liveLayer = onPet.layer else {
+                finish(after: 0.05, tail: 0, onPet: onPet, completion: completion)
+                return
+            }
+            // Wipe the live image and video together without handing off to a snapshot.
+            _ = animateScanlineMask(on: liveLayer, revealing: false, delay: sweepDelay, duration: sweepDuration)
+            finish(after: sweepDelay + sweepDuration, tail: 0, onPet: onPet, completion: completion)
+            return
+        }
         beginEffect(onPet: onPet, padding: 70, fallback: completion) { [weak self] snap in
-            self?.runScanline(vanish: vanish, onPet: onPet, snapshot: snap, duration: duration, completion: completion)
+            self?.runScanlineArrival(onPet: onPet, snapshot: snap, duration: duration,
+                                     sweepDelay: sweepDelay, sweepDuration: sweepDuration, completion: completion)
         }
     }
 
-    private func runScanline(vanish: Bool, onPet: NSView, snapshot: CGImage, duration: CFTimeInterval, completion: @escaping () -> Void) {
-        let rect = petRect(in: onPet)
-        let t0 = CACurrentMediaTime()
-
-        let petLayer = CALayer()
-        petLayer.frame = rect
-        petLayer.contents = snapshot
-        overlay.addSublayer(petLayer)
-        stagingLayer = petLayer
-        liveContentLayers.append(petLayer)
-
-        // Sweeping noise-edged mask. Vanish: the opaque zone (below the
-        // band) shrinks downward as the band sweeps down. Appear: the band
-        // sweeps down printing opaque above itself.
+    private func animateScanlineMask(
+        on layer: CALayer, revealing: Bool, delay: CFTimeInterval, duration: CFTimeInterval
+    ) -> CFTimeInterval {
+        let rect = layer.bounds
         let bandHeight = max(20, rect.height * 0.3)
         let maskHeight = rect.height * 2 + bandHeight
         let mask = CALayer()
@@ -548,33 +547,44 @@ final class TeleportEffectRenderer {
         mask.contents = Self.makeVerticalNoiseBandMask(
             petSize: rect.size,
             band: bandHeight,
-            opaqueOnTop: !vanish
+            opaqueOnTop: revealing
         )
-        // Image layout (opaqueOnTop=true): [opaque H][band][clear H] from top.
-        // BOTH directions slide the mask down by pet height + band, so the
-        // boundary tracks the bright head top→bottom; the image choice above
-        // decides whether that boundary erases (vanish: opaque below the
-        // band) or prints (appear: opaque above it).
-        let startOriginY: CGFloat = 0
-        let endOriginY: CGFloat = -(rect.height + bandHeight)
-        mask.frame = CGRect(x: -2, y: startOriginY, width: rect.width + 4, height: maskHeight)
-        petLayer.mask = mask
-
-        let startPosY = startOriginY + maskHeight / 2
-        let endPosY = endOriginY + maskHeight / 2
+        // Sliding the band down erases with the clear side above it, or reveals with the opaque side above it.
+        let startPosY = rect.minY + maskHeight / 2
+        let endPosY = startPosY - rect.height - bandHeight
+        let t0 = CACurrentMediaTime()
         let sweep = CABasicAnimation(keyPath: "position.y")
         sweep.fromValue = startPosY
         sweep.toValue = endPosY
-        sweep.duration = duration * 0.85
-        sweep.beginTime = t0 + duration * 0.08
+        sweep.duration = duration
+        sweep.beginTime = layer.convertTime(t0 + delay, from: nil)
         sweep.timingFunction = Self.easeInOut
         sweep.fillMode = .both
         sweep.isRemovedOnCompletion = false
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.bounds = CGRect(x: 0, y: 0, width: rect.width + 4, height: maskHeight)
+        mask.position = CGPoint(x: rect.midX, y: endPosY)
+        layer.mask = mask
         mask.add(sweep, forKey: "sweep")
-        // NB: mask coordinates live in petLayer's BOUNDS space — rect.midX
-        // (canvas space) would shove the mask sideways off the pet entirely,
-        // leaving the snapshot fully masked-out for the whole sweep.
-        mask.position = CGPoint(x: rect.width / 2, y: endPosY)
+        CATransaction.commit()
+        return t0
+    }
+
+    private func runScanlineArrival(
+        onPet: NSView, snapshot: CGImage, duration: CFTimeInterval,
+        sweepDelay: CFTimeInterval, sweepDuration: CFTimeInterval, completion: @escaping () -> Void
+    ) {
+        let rect = petRect(in: onPet)
+        let petLayer = CALayer()
+        petLayer.frame = rect
+        petLayer.contents = snapshot
+        overlay.addSublayer(petLayer)
+        stagingLayer = petLayer
+        liveContentLayers.append(petLayer)
+        let t0 = animateScanlineMask(on: petLayer, revealing: true, delay: sweepDelay, duration: sweepDuration)
+        let sweepStart = t0 + sweepDelay
 
         // The bright printing head travels with the boundary.
         let head = CAGradientLayer()
@@ -618,8 +628,8 @@ final class TeleportEffectRenderer {
         let headMove = CABasicAnimation(keyPath: "position.y")
         headMove.fromValue = sweepFromY
         headMove.toValue = sweepToY
-        headMove.duration = duration * 0.85
-        headMove.beginTime = t0 + duration * 0.08
+        headMove.duration = sweepDuration
+        headMove.beginTime = sweepStart
         headMove.timingFunction = Self.easeInOut
         headMove.fillMode = .both
         headMove.isRemovedOnCompletion = false
@@ -640,8 +650,8 @@ final class TeleportEffectRenderer {
             let fringeMove = CABasicAnimation(keyPath: "position.y")
             fringeMove.fromValue = sweepFromY + offset
             fringeMove.toValue = sweepToY + offset
-            fringeMove.duration = duration * 0.85
-            fringeMove.beginTime = t0 + duration * 0.08
+            fringeMove.duration = sweepDuration
+            fringeMove.beginTime = sweepStart
             fringeMove.timingFunction = Self.easeInOut
             fringeMove.fillMode = .both
             fringeMove.isRemovedOnCompletion = false
@@ -764,96 +774,6 @@ final class TeleportEffectRenderer {
 
         finish(after: duration, tail: 0.2, onPet: onPet, completion: completion)
     }
-
-    // MARK: - Photo develop (老照片显影)
-
-    private func develop(vanish: Bool, onPet: NSView, completion: @escaping () -> Void) {
-        // Polaroid: appear develops the image out of a blank white frame
-        // (sepia → colour, contrast ramps up); vanish washes it back out.
-        let duration: CFTimeInterval = 1.3
-        beginEffect(onPet: onPet, padding: 60, fallback: completion) { [weak self] snap in
-            self?.runDevelop(vanish: vanish, onPet: onPet, snapshot: snap, duration: duration, completion: completion)
-        }
-    }
-
-    private func runDevelop(vanish: Bool, onPet: NSView, snapshot: CGImage, duration: CFTimeInterval, completion: @escaping () -> Void) {
-        let rect = petRect(in: onPet)
-        let t0 = CACurrentMediaTime()
-
-        let petLayer = CALayer()
-        petLayer.frame = rect
-        petLayer.contents = snapshot
-        overlay.addSublayer(petLayer)
-        stagingLayer = petLayer
-        liveContentLayers.append(petLayer)
-
-        var petFilters: [CIFilter] = []
-        if let sepia = CIFilter(name: "CISepiaTone") {
-            sepia.setValue(vanish ? 0.0 : 0.9, forKey: kCIInputIntensityKey)
-            sepia.name = "devSepia"
-            petFilters.append(sepia)
-        }
-        if let colorControl = CIFilter(name: "CIColorControls") {
-            colorControl.setValue(vanish ? 1.0 : 0.25, forKey: kCIInputSaturationKey)
-            colorControl.name = "devColor"
-            petFilters.append(colorControl)
-        }
-        if !petFilters.isEmpty {
-            petLayer.filters = petFilters
-
-            let sepiaAnim = CABasicAnimation(keyPath: "filters.devSepia.inputIntensity")
-            sepiaAnim.fromValue = vanish ? 0.0 : 0.9
-            sepiaAnim.toValue = vanish ? 0.9 : 0.0
-            sepiaAnim.beginTime = t0 + duration * 0.1
-            sepiaAnim.duration = duration * 0.6
-            sepiaAnim.timingFunction = Self.easeInOut
-            sepiaAnim.fillMode = .both
-            sepiaAnim.isRemovedOnCompletion = false
-            petLayer.add(sepiaAnim, forKey: "sepia")
-
-            let satAnim = CABasicAnimation(keyPath: "filters.devColor.inputSaturation")
-            satAnim.fromValue = vanish ? 1.0 : 0.25
-            satAnim.toValue = vanish ? 0.25 : 1.0
-            satAnim.beginTime = t0 + duration * 0.15
-            satAnim.duration = duration * 0.6
-            satAnim.timingFunction = Self.easeInOut
-            satAnim.fillMode = .both
-            satAnim.isRemovedOnCompletion = false
-            petLayer.add(satAnim, forKey: "sat")
-        }
-
-        // The white wash: development happens under it (appear), or it
-        // floods back over the picture (vanish). Uneven keyframes give it
-        // the chemical, non-linear feel of a real print.
-        let wash = addEnergyShell(rect: rect, snapshot: snapshot)
-        let washAnim = CAKeyframeAnimation(keyPath: "opacity")
-        if vanish {
-            washAnim.values = [0, 0.2, 0.5, 0.75, 0.95, 0]
-            washAnim.keyTimes = [0, 0.25, 0.45, 0.62, 0.82, 1]
-        } else {
-            washAnim.values = [0.95, 0.85, 0.6, 0.35, 0.12, 0]
-            washAnim.keyTimes = [0, 0.2, 0.42, 0.62, 0.82, 1]
-        }
-        washAnim.beginTime = t0
-        washAnim.duration = duration
-        washAnim.fillMode = .both
-        washAnim.isRemovedOnCompletion = false
-        wash.add(washAnim, forKey: "wash")
-
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = vanish ? 1 : 0
-        fade.toValue = vanish ? 0 : 1
-        fade.beginTime = t0 + (vanish ? duration * 0.72 : 0)
-        fade.duration = duration * (vanish ? 0.25 : 0.3)
-        fade.timingFunction = vanish ? Self.easeInSoft : Self.easeOutSoft
-        fade.fillMode = .both
-        fade.isRemovedOnCompletion = false
-        petLayer.add(fade, forKey: "o")
-        petLayer.opacity = vanish ? 0 : 1
-
-        finish(after: duration, tail: 0.18, onPet: onPet, completion: completion)
-    }
-
 
     // MARK: - Reminder bubble
 
@@ -1122,41 +1042,6 @@ final class TeleportEffectRenderer {
         ring.add(ringOp, forKey: "o")
     }
 
-    /// White "energy shell": the cat's own alpha filled with light, staged
-    /// in the overlay. Vanish flashes it as the energize tell; appear keeps
-    /// it up so the cat arrives AS light and anneals into the real thing.
-    private func addEnergyShell(rect: CGRect, snapshot: CGImage) -> CALayer {
-        let shell = CALayer()
-        shell.frame = rect
-        shell.backgroundColor = NSColor.white.cgColor
-        let shellMask = CALayer()
-        shellMask.frame = CGRect(origin: .zero, size: rect.size)
-        shellMask.contents = snapshot
-        shell.mask = shellMask
-        shell.opacity = 0
-        overlay.addSublayer(shell)
-        liveContentLayers.append(shellMask)
-        return shell
-    }
-
-    private func flashShell(_ shell: CALayer, vanish: Bool, duration: CFTimeInterval) {
-        let anim = CAKeyframeAnimation(keyPath: "opacity")
-        if vanish {
-            // Energize flash up front, then a faint "residual heat" whiff
-            // near the end before the last of the light dissipates.
-            anim.values = [0, 0.55, 0, 0, 0.22, 0]
-            anim.keyTimes = [0, 0.14, 0.3, 0.7, 0.84, 1]
-            anim.duration = duration
-        } else {
-            anim.values = [0.85, 0.72, 0]
-            anim.keyTimes = [0, 0.55, 1]
-            anim.duration = duration * 0.85
-        }
-        anim.fillMode = .both
-        anim.isRemovedOnCompletion = false
-        shell.add(anim, forKey: "energy")
-    }
-
     /// "Energy gathering" cue: motes drift inward onto the landing spot
     /// during the first beat of an appear, so the cat doesn't form cold.
     private func addConvergenceCue(rect: CGRect, color: NSColor, duration: CFTimeInterval) {
@@ -1393,8 +1278,6 @@ final class TeleportEffectRenderer {
         stagingLayer = petLayer
         liveContentLayers.append(petLayer)
 
-        let shell = addEnergyShell(rect: rect, snapshot: snapshot)
-        flashShell(shell, vanish: vanish, duration: duration)
         if !vanish {
             addConvergenceCue(rect: rect, color: Self.ashWarm, duration: duration)
         }
@@ -1508,9 +1391,7 @@ final class TeleportEffectRenderer {
 
         emitter.emitterCells = [flake, dust, debris]
 
-        // Burning edge: a thin ember-tinted band rides the dissolve front,
-        // flickering — the dissolve looks driven by something, not just
-        // wiped by a mask.
+        // The vertical edge follows the ash front through both sweeps.
         let edge = CAGradientLayer()
         edge.bounds = CGRect(x: 0, y: 0, width: 26, height: rect.height + 4)
         edge.startPoint = CGPoint(x: 0, y: 0.5)
@@ -1537,8 +1418,14 @@ final class TeleportEffectRenderer {
         edge.position = CGPoint(x: endX, y: rect.midY)
 
         let edgeGlow = CAKeyframeAnimation(keyPath: "opacity")
-        edgeGlow.values = [0, 0.85, 0.72, 0.9, 0.68, 0]
-        edgeGlow.keyTimes = [0, 0.15, 0.4, 0.6, 0.85, 1]
+        if vanish {
+            edgeGlow.values = [0, 0.65, 0.65, 0]
+            edgeGlow.keyTimes = [0, 0.22, 0.83, 1]
+            edgeGlow.timingFunctions = [Self.easeInOut, Self.easeInOut, Self.easeInOut]
+        } else {
+            edgeGlow.values = [0, 0.85, 0.72, 0.9, 0.68, 0]
+            edgeGlow.keyTimes = [0, 0.15, 0.4, 0.6, 0.85, 1]
+        }
         edgeGlow.duration = duration * 0.9
         edgeGlow.fillMode = .both
         edgeGlow.isRemovedOnCompletion = false
@@ -1800,202 +1687,27 @@ final class TeleportEffectRenderer {
 
     // MARK: - Blink
 
-    private func flashBlink(vanish: Bool, onPet: NSView, direction: CGVector?, completion: @escaping () -> Void) {
-        let duration: CFTimeInterval = 0.5
-        beginEffect(onPet: onPet, padding: 88, fallback: completion) { [weak self] snap in
-            self?.runFlashBlink(
-                vanish: vanish,
-                onPet: onPet,
-                snapshot: snap,
-                direction: direction,
-                duration: duration,
-                completion: completion
-            )
+    private func blink(vanish: Bool, onPet: NSView, completion: @escaping () -> Void) {
+        let duration: CFTimeInterval = 0.10
+        beginEffect(onPet: onPet, padding: 0, fallback: completion) { [weak self] snapshot in
+            guard let self else { return }
+            let petLayer = CALayer()
+            petLayer.frame = self.petRect(in: onPet)
+            petLayer.contents = snapshot
+            self.overlay.addSublayer(petLayer)
+            self.stagingLayer = petLayer
+            self.liveContentLayers.append(petLayer)
+
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = vanish ? 1 : 0
+            fade.toValue = vanish ? 0 : 1
+            fade.duration = duration
+            fade.timingFunction = vanish ? Self.easeInSoft : Self.easeOutSoft
+            fade.fillMode = .both
+            fade.isRemovedOnCompletion = false
+            petLayer.add(fade, forKey: "o")
+            petLayer.opacity = vanish ? 0 : 1
+            self.finish(after: duration, tail: 0, onPet: onPet, completion: completion)
         }
-    }
-
-    private func runFlashBlink(
-        vanish: Bool,
-        onPet: NSView,
-        snapshot: CGImage,
-        direction: CGVector?,
-        duration: CFTimeInterval,
-        completion: @escaping () -> Void
-    ) {
-        let rect = petRect(in: onPet)
-        let dir = direction ?? CGVector(dx: 0, dy: 1)
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let dash = min(64, rect.width * 0.45)
-        func along(_ s: CGFloat) -> CGPoint {
-            CGPoint(x: center.x + dir.dx * s, y: center.y + dir.dy * s)
-        }
-
-        // Flash-step: the snapshot rides inside a replicator whose delayed
-        // instances replay the dash slightly behind — a few CRISP ghosts
-        // (wider delay, cool tint) instead of a tight blurry smear.
-        let replicator = CAReplicatorLayer()
-        replicator.frame = overlay.bounds
-        replicator.instanceCount = 4
-        replicator.instanceDelay = 0.045
-        replicator.instanceAlphaOffset = -0.26
-        replicator.instanceRedOffset = -0.05
-        replicator.instanceGreenOffset = -0.02
-        replicator.instanceBlueOffset = 0.04
-        overlay.addSublayer(replicator)
-
-        let petLayer = CALayer()
-        petLayer.frame = rect
-        petLayer.contents = snapshot
-        petLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        petLayer.position = center
-        replicator.addSublayer(petLayer)
-        stagingLayer = replicator
-        liveContentLayers.append(petLayer)
-
-        // Dash out towards the destination / slide in from the origin side.
-        let move = CAKeyframeAnimation(keyPath: "position")
-        if vanish {
-            move.values = [center, along(-8), along(dash)].map { NSValue(point: $0) }
-            move.keyTimes = [0, 0.3, 1]
-            move.timingFunctions = [Self.easeOutSoft, Self.easeInSoft]
-        } else {
-            move.values = [along(-dash), along(6), center].map { NSValue(point: $0) }
-            move.keyTimes = [0, 0.72, 1]
-            move.timingFunctions = [Self.easeOutSoft, Self.easeInOut]
-        }
-        move.duration = duration
-        move.fillMode = .both
-        move.isRemovedOnCompletion = false
-        petLayer.add(move, forKey: "dash")
-        petLayer.position = vanish ? along(dash) : center
-
-        // White silhouette flash: a white layer masked by the snapshot's
-        // alpha, so the CAT ITSELF flashes to light — the anime tell for a
-        // flash-step — instead of a flat glow blob over everything.
-        let silhouette = CALayer()
-        silhouette.frame = petLayer.bounds
-        silhouette.backgroundColor = NSColor.white.cgColor
-        let silhouetteMask = CALayer()
-        silhouetteMask.frame = petLayer.bounds
-        silhouetteMask.contents = snapshot
-        silhouette.mask = silhouetteMask
-        silhouette.opacity = 0
-        petLayer.addSublayer(silhouette)
-        liveContentLayers.append(silhouetteMask)
-
-        let flashAnim = CAKeyframeAnimation(keyPath: "opacity")
-        if vanish {
-            // A snap of light right before the dash launches.
-            flashAnim.values = [0, 0.95, 0]
-            flashAnim.keyTimes = [0, 0.4, 1]
-            flashAnim.duration = 0.16
-        } else {
-            // Arrives AS light, then anneals into the real cat.
-            flashAnim.values = [1, 1, 0]
-            flashAnim.keyTimes = [0, 0.5, 1]
-            flashAnim.duration = duration * 0.85
-        }
-        flashAnim.fillMode = .both
-        flashAnim.isRemovedOnCompletion = false
-        silhouette.add(flashAnim, forKey: "flash")
-
-        // Speed lines along the dash direction: drawn fast, consumed fast.
-        let perp = CGVector(dx: -dir.dy, dy: dir.dx)
-        let lineSpecs: [(offset: CGFloat, lead: CGFloat, delay: CFTimeInterval)] = [
-            (-rect.height * 0.22, 0.9, 0.02),
-            (rect.height * 0.06, 1.0, 0.0),
-            (rect.height * 0.3, 0.72, 0.045)
-        ]
-        for spec in lineSpecs {
-            let base = CGPoint(
-                x: center.x + perp.dx * spec.offset,
-                y: center.y + perp.dy * spec.offset
-            )
-            let span = (dash + rect.width * 0.5) * spec.lead
-            let startP: CGPoint
-            let endP: CGPoint
-            if vanish {
-                startP = CGPoint(x: base.x - dir.dx * span * 0.4, y: base.y - dir.dy * span * 0.4)
-                endP = CGPoint(x: base.x + dir.dx * span, y: base.y + dir.dy * span)
-            } else {
-                startP = CGPoint(x: base.x - dir.dx * span, y: base.y - dir.dy * span)
-                endP = CGPoint(x: base.x + dir.dx * span * 0.4, y: base.y + dir.dy * span * 0.4)
-            }
-            let linePath = CGMutablePath()
-            linePath.move(to: startP)
-            linePath.addLine(to: endP)
-            let line = CAShapeLayer()
-            line.path = linePath
-            line.strokeColor = Self.beamCore.withAlphaComponent(0.85).cgColor
-            line.fillColor = nil
-            line.lineWidth = 1.6
-            line.lineCap = .round
-            line.strokeEnd = 0
-            overlay.addSublayer(line)
-
-            let lineBegin = CACurrentMediaTime() + (vanish ? duration * 0.22 : 0) + spec.delay
-            let drawLine = CABasicAnimation(keyPath: "strokeEnd")
-            drawLine.fromValue = 0
-            drawLine.toValue = 1
-            drawLine.beginTime = lineBegin
-            drawLine.duration = 0.1
-            drawLine.timingFunction = Self.easeOutSoft
-            drawLine.fillMode = .both
-            drawLine.isRemovedOnCompletion = false
-            line.add(drawLine, forKey: "draw")
-            line.strokeEnd = 1
-
-            let chaseLine = CABasicAnimation(keyPath: "strokeStart")
-            chaseLine.fromValue = 0
-            chaseLine.toValue = 1
-            chaseLine.beginTime = lineBegin + 0.06
-            chaseLine.duration = 0.12
-            chaseLine.timingFunction = Self.easeInSoft
-            chaseLine.fillMode = .both
-            chaseLine.isRemovedOnCompletion = false
-            line.add(chaseLine, forKey: "chase")
-            line.strokeStart = 1
-        }
-
-        // Barely-there scale breathing — the step reads through motion and
-        // light, not through the cat visibly shrinking.
-        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
-        if vanish {
-            scale.values = [1.0, 1.03, 0.97]
-            scale.keyTimes = [0, 0.3, 1]
-            scale.timingFunctions = [Self.easeOutSoft, Self.easeInSoft]
-        } else {
-            scale.values = [0.97, 1.02, 1.0]
-            scale.keyTimes = [0, 0.72, 1]
-            scale.timingFunctions = [Self.easeOutSoft, Self.easeInOut]
-        }
-        scale.duration = duration
-        scale.fillMode = .forwards
-        scale.isRemovedOnCompletion = false
-        petLayer.add(scale, forKey: "s")
-
-        // Vanish: stay solid through most of the dash, then snap away.
-        // Appear: fade up fast so the silhouette carries the entrance.
-        let fade = CABasicAnimation(keyPath: "opacity")
-        if vanish {
-            fade.fromValue = 1
-            fade.toValue = 0
-            fade.beginTime = CACurrentMediaTime() + duration * 0.5
-            fade.duration = duration * 0.42
-            fade.timingFunction = Self.easeInSoft
-        } else {
-            fade.fromValue = 0
-            fade.toValue = 1
-            fade.duration = duration * 0.35
-            fade.timingFunction = Self.easeOutSoft
-        }
-        fade.fillMode = .both
-        fade.isRemovedOnCompletion = false
-        petLayer.add(fade, forKey: "o")
-        petLayer.opacity = vanish ? 0 : 1
-        petLayer.transform = CATransform3DMakeScale(vanish ? 0.97 : 1.0, vanish ? 0.97 : 1.0, 1)
-
-        // Tail covers the replicator ghosts finishing their delayed replay.
-        finish(after: duration, tail: 0.2, onPet: onPet, completion: completion)
     }
 }

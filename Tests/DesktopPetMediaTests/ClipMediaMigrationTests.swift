@@ -168,6 +168,13 @@ final class ClipMediaMigrationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTAssertTrue(first.isReadyForDisplay)
+        let firstItem = try XCTUnwrap(first.player?.currentItem)
+        let firstOutput = try XCTUnwrap(firstItem.outputs.first as? AVPlayerItemVideoOutput)
+        for _ in 0..<3 {
+            XCTAssertNotNil(video.snapshot())
+            XCTAssertEqual(firstItem.outputs.count, 1)
+            XCTAssertTrue(firstItem.outputs.first === firstOutput)
+        }
         let smallerRect = CGRect(x: 2, y: 3, width: 48, height: 40)
         display("second", rect: smallerRect, windowShift: CGPoint(x: 8, y: 4))
         XCTAssertEqual(first.frame, CGRect(x: -10, y: -7, width: 64, height: 48))
@@ -291,15 +298,16 @@ final class ClipMediaMigrationTests: XCTestCase {
         var now = 0.0
         var players: [AVPlayer] = []
         let video = AlphaVideoPlayback(movieURLForID: { _ in directory.appendingPathComponent("animation.mov") },
-            powerMonitor: power, playerFactory: { let p = AVPlayer(); players.append(p); return p },
+            holdsFrameBetweenClips: true, powerMonitor: power, playerFactory: { let p = AVPlayer(); players.append(p); return p },
             uptime: { now }, maximumPlayerAge: 10)
         defer { video.stop() }
         let view = NSView(frame: CGRect(x: 0, y: 0, width: 64, height: 48))
         XCTAssertTrue(video.display(id: "test", frame: 1, frameCount: 3, fps: 24, in: view, rect: view.bounds))
         let oldItem = try XCTUnwrap(players[0].currentItem)
-        XCTAssertTrue(oldItem.outputs.isEmpty)
+        let output = try XCTUnwrap(oldItem.outputs.first as? AVPlayerItemVideoOutput)
         _ = video.snapshot()
         XCTAssertEqual(oldItem.outputs.count, 1)
+        XCTAssertTrue(oldItem.outputs.first === output)
         now = 11
         XCTAssertTrue(video.display(id: "test", frame: 3, frameCount: 3, fps: 24, in: view, rect: view.bounds))
         XCTAssertEqual(players.count, 1)
@@ -307,6 +315,9 @@ final class ClipMediaMigrationTests: XCTestCase {
         XCTAssertEqual(players.count, 2)
         XCTAssertNil(players[0].currentItem)
         XCTAssertTrue(oldItem.outputs.isEmpty)
+        let newItem = try XCTUnwrap(players[1].currentItem)
+        XCTAssertEqual(newItem.outputs.count, 1)
+        XCTAssertFalse(newItem.outputs.first === output)
         XCTAssertEqual(video.playbackTime(for: "test"), 0)
     }
 

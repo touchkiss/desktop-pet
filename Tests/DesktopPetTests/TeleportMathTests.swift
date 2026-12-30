@@ -18,6 +18,32 @@ final class TeleportMathTests: XCTestCase {
         XCTAssertEqual(TeleportMath.hiddenDuration(frequency: 1), 0.6, accuracy: 0.001)
     }
 
+    func testPairedSmearUsesShortHiddenPauseAtAnyFrequency() {
+        for frequency in [0.0, 0.5, 1.0] {
+            XCTAssertEqual(
+                TeleportMath.hiddenDuration(frequency: frequency, vanish: .smear, appear: .smear),
+                0.08,
+                accuracy: 0.001
+            )
+        }
+    }
+
+    func testMixedSmearAndBlinkKeepTheirExistingHiddenTiming() {
+        XCTAssertEqual(TeleportMath.hiddenDuration(frequency: 0, vanish: .smear, appear: .pixel), 2)
+        XCTAssertEqual(TeleportMath.hiddenDuration(frequency: 0, vanish: .pixel, appear: .smear), 2)
+        XCTAssertEqual(TeleportMath.hiddenDuration(frequency: 0, vanish: .blink, appear: .blink), 0)
+    }
+
+    func testAshAndScanlineUseShortHiddenPauseInPairsAndMixedTrips() {
+        for style in [TeleportEffectStyle.particles, .scanline] {
+            for frequency in [0.0, 1.0] {
+                XCTAssertEqual(TeleportMath.hiddenDuration(frequency: frequency, vanish: style, appear: style), 0.12)
+                XCTAssertEqual(TeleportMath.hiddenDuration(frequency: frequency, vanish: style, appear: .pixel), 0.12)
+                XCTAssertEqual(TeleportMath.hiddenDuration(frequency: frequency, vanish: .pixel, appear: style), 0.12)
+            }
+        }
+    }
+
     func testJitterStaysWithin15Percent() {
         let base = 36.0
         for _ in 0..<50 {
@@ -239,9 +265,12 @@ final class TeleportMathTests: XCTestCase {
     }
 
     func testStreakAllowedRequiresBothEnds() {
+        XCTAssertTrue(TeleportMath.streakAllowed(vanishStyle: .ink, appearStyle: .ink))
         XCTAssertTrue(TeleportMath.streakAllowed(vanishStyle: .blink, appearStyle: .blink))
-        XCTAssertFalse(TeleportMath.streakAllowed(vanishStyle: .blink, appearStyle: .particles))
-        XCTAssertFalse(TeleportMath.streakAllowed(vanishStyle: .develop, appearStyle: .blink))
+        XCTAssertFalse(TeleportMath.streakAllowed(vanishStyle: .blink, appearStyle: .ink))
+        XCTAssertFalse(TeleportMath.streakAllowed(vanishStyle: .ink, appearStyle: .blink))
+        XCTAssertFalse(TeleportMath.streakAllowed(vanishStyle: .ink, appearStyle: .particles))
+        XCTAssertFalse(TeleportMath.streakAllowed(vanishStyle: .beam, appearStyle: .ink))
     }
 
     func testSwarmIsIntegrated() {
@@ -288,46 +317,15 @@ final class TeleportMathTests: XCTestCase {
 
     func testStyleSupportsStreakBinding() {
         XCTAssertTrue(TeleportMath.styleSupportsStreak(.blink))
-        XCTAssertTrue(TeleportMath.styleSupportsStreak(.smear))
+        XCTAssertFalse(TeleportMath.styleSupportsStreak(.smear))
         XCTAssertFalse(TeleportMath.styleSupportsStreak(.particles))
         XCTAssertFalse(TeleportMath.styleSupportsStreak(.beam))
         XCTAssertFalse(TeleportMath.styleSupportsStreak(.pixel))
         XCTAssertTrue(TeleportMath.styleSupportsStreak(.ink))
         XCTAssertFalse(TeleportMath.styleSupportsStreak(.scanline))
-        XCTAssertFalse(TeleportMath.styleSupportsStreak(.develop))
     }
 
     func testPickTravelMiddleRules() {
-        // Blink pairs favour shadow hops.
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .blink, appearStyle: .blink, unitRandom: 0.3),
-            .shadowHops
-        )
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .blink, appearStyle: .blink, unitRandom: 0.7),
-            .comet
-        )
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .blink, appearStyle: .blink, unitRandom: 0.9),
-            .vortex
-        )
-        // Smear is move-style: pairs draw across the whole bridge family.
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .smear, appearStyle: .blink, unitRandom: 0.2),
-            .comet
-        )
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .smear, appearStyle: .smear, unitRandom: 0.5),
-            .cloud
-        )
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .smear, appearStyle: .blink, unitRandom: 0.7),
-            .vortex
-        )
-        XCTAssertEqual(
-            TeleportMath.pickTravelMiddle(vanishStyle: .smear, appearStyle: .develop, unitRandom: 0.2),
-            .none
-        )
         // Wipe / in-place ends go bridgeless.
         XCTAssertEqual(
             TeleportMath.pickTravelMiddle(vanishStyle: .particles, appearStyle: .blink, unitRandom: 0.1),
@@ -337,6 +335,41 @@ final class TeleportMathTests: XCTestCase {
             TeleportMath.pickTravelMiddle(vanishStyle: .pixel, appearStyle: .pixel, unitRandom: 0.1),
             .none
         )
+    }
+
+    func testSmearSkipsTravelMiddleAtEitherEnd() {
+        for style in TeleportEffectStyle.allCases {
+            for roll in [0.2, 0.5, 0.7, 0.9] {
+                XCTAssertEqual(
+                    RandomTeleportEffects.all.middle(vanish: .smear, appear: style, roll: roll),
+                    .none
+                )
+                XCTAssertEqual(
+                    RandomTeleportEffects.all.middle(vanish: style, appear: .smear, roll: roll),
+                    .none
+                )
+            }
+        }
+    }
+
+    func testBlinkPairUsesShadowHopsForEveryRoll() {
+        for roll in [0.0, 0.5, 0.8, 1.0] {
+            XCTAssertEqual(
+                TeleportMath.pickTravelMiddle(vanishStyle: .blink, appearStyle: .blink, unitRandom: roll),
+                .shadowHops
+            )
+        }
+    }
+
+    func testMixedBlinkSkipsTravelMiddle() {
+        for style in TeleportEffectStyle.allCases where style != .blink {
+            for roll in [0.2, 0.5, 0.7, 0.9] {
+                XCTAssertEqual(TeleportMath.pickTravelMiddle(vanishStyle: .blink, appearStyle: style,
+                                                             unitRandom: roll), .none)
+                XCTAssertEqual(TeleportMath.pickTravelMiddle(vanishStyle: style, appearStyle: .blink,
+                                                             unitRandom: roll), .none)
+            }
+        }
     }
 
     func testPointAlongPolyline() {

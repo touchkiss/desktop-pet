@@ -3,7 +3,7 @@ public enum TeleportEffectStyle: String, CaseIterable, Sendable {
     case particles
     /// CRT switch-off / switch-on
     case beam
-    /// Quick flash-step blink
+    /// Near-instant disappearance and reappearance at fixed positions
     case blink
     /// Mosaic tiles crumble away / fly back together
     case pixel
@@ -13,8 +13,6 @@ public enum TeleportEffectStyle: String, CaseIterable, Sendable {
     case scanline
     /// 墨滴晕染 — ink bloom: desaturate, blur, crumble-edged blot
     case ink
-    /// 老照片显影 — Polaroid develop / wash out
-    case develop
     /// 像素洪流 — tiles shatter, funnel into one thin light stream, and
     /// reassemble at the destination (integrated whole-trip effect)
     case swarm

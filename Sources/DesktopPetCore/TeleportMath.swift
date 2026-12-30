@@ -21,9 +21,18 @@ public enum TeleportMath {
         lerp(60, 12, frequency)
     }
 
-    /// Hidden pause. Spec: lerp(2.0, 0.6, f).
-    public static func hiddenDuration(frequency: Double) -> Double {
-        lerp(2.0, 0.6, frequency)
+    /// Time spent hidden between the departure and arrival effects.
+    public static func hiddenDuration(
+        frequency: Double,
+        vanish: TeleportEffectStyle? = nil,
+        appear: TeleportEffectStyle? = nil
+    ) -> Double {
+        if vanish == .blink && appear == .blink { return 0 }
+        if vanish == .smear && appear == .smear { return 0.08 }
+        if vanish == .particles || appear == .particles || vanish == .scanline || appear == .scanline {
+            return 0.12
+        }
+        return lerp(2.0, 0.6, frequency)
     }
 
     /// `unitRandom` in 0...1 → ±15% around base.
@@ -66,15 +75,9 @@ public enum TeleportMath {
         clamp01(unitRandom) < travelStreakChance
     }
 
-    /// Styles the travel streak pairs well with. Wipe-style and in-place
-    /// styles read as overkill with a bridge flying between the points.
+    /// Styles with a separate bridge when used at both ends.
     public static func styleSupportsStreak(_ style: TeleportEffectStyle) -> Bool {
-        switch style {
-        case .blink, .smear, .ink:
-            return true
-        case .particles, .beam, .pixel, .scanline, .develop, .swarm:
-            return false
-        }
+        style == .blink || style == .ink
     }
 
     /// Some styles come as a PAIR: if either end draws them, the whole trip
@@ -93,35 +96,17 @@ public enum TeleportMath {
         return (vanishDraw, appearDraw)
     }
 
-    /// Pick the bridge between the two ends. Whirlwind trips ride the
-    /// twisting vortex; blink pairs favour shadow hops; move-style pairs
-    /// draw from the whole family; wipe/in-place pairs go bridgeless.
+    /// Blink always uses shadow hops. Ink chooses among its available looks.
     public static func pickTravelMiddle(
         vanishStyle: TeleportEffectStyle,
         appearStyle: TeleportEffectStyle,
         unitRandom: Double
     ) -> TravelMiddle {
+        guard streakAllowed(vanishStyle: vanishStyle, appearStyle: appearStyle) else { return .none }
+        if vanishStyle == .blink { return .shadowHops }
         let r = clamp01(unitRandom)
-        if vanishStyle == .swarm || appearStyle == .swarm {
-            // The swarm IS its own bridge — never stack another one.
-            return .none
-        }
-        if vanishStyle == .ink && appearStyle == .ink {
-            // Ink rides ink: a wash-toned comet or twisting strands.
-            if r < 0.5 { return .comet }
-            return r < 0.8 ? .vortex : .shadowHops
-        }
-        if vanishStyle == .blink && appearStyle == .blink {
-            if r < 0.55 { return .shadowHops }
-            return r < 0.8 ? .comet : .vortex
-        }
-        if styleSupportsStreak(vanishStyle) && styleSupportsStreak(appearStyle) {
-            if r < 0.35 { return .comet }
-            if r < 0.6 { return .cloud }
-            if r < 0.8 { return .vortex }
-            return .shadowHops
-        }
-        return .none
+        if r < 0.5 { return .comet }
+        return r < 0.8 ? .vortex : .shadowHops
     }
 
     /// Point at `fraction` (0…1) of the way along the polyline
@@ -149,13 +134,12 @@ public enum TeleportMath {
         return to
     }
 
-    /// Vanish and appear styles are picked independently; the streak only
-    /// flies when BOTH ends can hand off to it.
+    /// A bridge requires a matching departure and arrival style.
     public static func streakAllowed(
         vanishStyle: TeleportEffectStyle,
         appearStyle: TeleportEffectStyle
     ) -> Bool {
-        styleSupportsStreak(vanishStyle) && styleSupportsStreak(appearStyle)
+        vanishStyle == appearStyle && styleSupportsStreak(vanishStyle)
     }
 
     /// Travel-streak flight time by path length (points): clamp(0.3, d/2400, 0.85).

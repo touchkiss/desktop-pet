@@ -5,6 +5,10 @@ import DesktopPetCore
 @main
 enum DesktopPetMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == CrashReportArchive.argument {
+            CrashReportArchive.watch()
+            return
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -15,6 +19,7 @@ enum DesktopPetMain {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var crashWatcher: Process?
     let store = LibraryStore()
     let engine = PlaylistEngine()
 
@@ -37,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isRecoveringDisplaySleepSetting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        crashWatcher = CrashReportArchive.startWatcher()
         let powerMonitor = PlaybackPowerMonitor.shared
         engine.playbackIsSuspended = { powerMonitor.isSuspended }
         powerMonitor.changes.addObserver(self, selector: #selector(screenLockChanged),
@@ -260,6 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func playbackPowerChanged() {
         if PlaybackPowerMonitor.shared.isSuspended {
+            store.flushPlaybackHistory()
             engine.suspendTimer()
         } else {
             engine.resumeTimer()
@@ -437,6 +444,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        store.flushPlaybackHistory()
+        if let crashWatcher, crashWatcher.isRunning { crashWatcher.terminate() }
         idlePresentationTimer?.invalidate()
         idlePresentationTimer = nil
         do {

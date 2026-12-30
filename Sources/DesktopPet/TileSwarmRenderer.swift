@@ -3,17 +3,26 @@ import DesktopPetCore
 import QuartzCore
 
 /// 像素洪流 — the cat shatters into a grid of tiles at the origin, and the
-/// shards immediately funnel into ONE thin glowing strand (the travel-streak
+/// shards then funnel into ONE thin glowing strand (the travel-streak
 /// look) that flows along a single gentle arc; at the far end they fan back
-/// out and reassemble into the cat, where the live video takes over. One
-/// integrated journey on one oversized canvas window: no vanish / bridge /
-/// appear seams.
+/// out and reassemble into the cat, where the live video takes over.
+/// Each display draws its portion of the same animation.
 @MainActor
 final class TileSwarmRenderer {
-    private var window: NSWindow?
+    private struct ShardMotion {
+        let lateral = CGFloat.random(in: -4...4)
+        let stagger = Double.random(in: 0...0.04)
+        let spin = CGFloat.random(in: -0.7...0.7)
+    }
+
+    private var windows: [NSWindow] = []
     private var landWork: DispatchWorkItem?
     private var teardownWork: DispatchWorkItem?
 
+    private static let grid = 10
+    private static let shatterStart: CFTimeInterval = 0.05
+    private static let shatterDuration: CFTimeInterval = 0.18
+    private static let streamStart = shatterStart + shatterDuration
     private static let shardGlow = NSColor(calibratedRed: 0.98, green: 0.84, blue: 0.5, alpha: 1)
     private static let trailTone = NSColor(calibratedRed: 0.95, green: 0.75, blue: 0.35, alpha: 1)
 
@@ -21,12 +30,14 @@ final class TileSwarmRenderer {
     /// coordinates (same size — the swarm carries the current cat).
     /// `onLanded` fires as the tiles lock in, so the live pet can take over
     /// underneath the fading swarm.
+    /// Returns once the departure canvas is staged and visible.
+    @discardableResult
     func play(
         fromRect: CGRect,
         toRect: CGRect,
         snapshot: CGImage,
         onLanded: @escaping () -> Void
-    ) {
+    ) -> Bool {
         cancel()
 
         let chord = max(1, hypot(toRect.midX - fromRect.midX, toRect.midY - fromRect.midY))
@@ -36,49 +47,81 @@ final class TileSwarmRenderer {
         let margin = max(220, chord * 0.16)
         let box = fromRect.union(toRect).insetBy(dx: -margin, dy: -margin)
 
-        let win = makeWindow(frame: box)
-        window = win
-        guard let root = win.contentView?.layer else {
+        // A window that spans displays can be composited only in its owning
+        // Space. Give each display its own viewport onto the same trip.
+        let viewports = NSScreen.screens.map { box.intersection($0.frame) }.filter { !$0.isEmpty }
+        windows = (viewports.isEmpty ? [box] : viewports).map(makeWindow)
+        let roots = windows.compactMap { $0.contentView?.layer }
+        guard roots.count == windows.count else {
             close()
-            onLanded()
-            return
+            return false
         }
 
+        let control = TeleportMath.travelControlPoint(
+            from: CGPoint(x: fromRect.midX, y: fromRect.midY),
+            to: CGPoint(x: toRect.midX, y: toRect.midY),
+            bulgeUnit: Double.random(in: 0...1),
+            sideUnit: Double.random(in: 0...1)
+        )
+        let motions = (0..<(Self.grid * Self.grid)).map { _ in ShardMotion() }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (window, root) in zip(windows, roots) {
+            stageScene(in: root, viewport: window.frame, fromRect: fromRect, toRect: toRect,
+                       snapshot: snapshot, controlPoint: control, total: total, motions: motions)
+        }
+        for window in windows { window.orderFrontRegardless() }
+        // Use one clock for every viewport, after all of them have been staged.
+        let mediaStart = CACurrentMediaTime()
+        let started = DispatchTime.now()
+        for root in roots {
+            root.beginTime = root.superlayer?.convertTime(mediaStart, from: nil) ?? mediaStart
+        }
+        CATransaction.commit()
+
+        let land = DispatchWorkItem { onLanded() }
+        landWork = land
+        DispatchQueue.main.asyncAfter(deadline: started + Self.streamStart + total * 0.95, execute: land)
+        let teardown = DispatchWorkItem { [weak self] in self?.close() }
+        teardownWork = teardown
+        DispatchQueue.main.asyncAfter(deadline: started + Self.streamStart + total + 0.35, execute: teardown)
+        return true
+    }
+
+    private func stageScene(
+        in root: CALayer, viewport: CGRect, fromRect: CGRect, toRect: CGRect,
+        snapshot: CGImage, controlPoint: CGPoint, total: CFTimeInterval, motions: [ShardMotion]
+    ) {
         func local(_ rect: CGRect) -> CGRect {
             CGRect(
-                x: rect.minX - box.minX,
-                y: rect.minY - box.minY,
+                x: rect.minX - viewport.minX,
+                y: rect.minY - viewport.minY,
                 width: rect.width,
                 height: rect.height
             )
         }
         let a = local(fromRect)
         let b = local(toRect)
+        let chord = max(1, hypot(b.midX - a.midX, b.midY - a.midY))
         let normal = CGVector(
             dx: -(b.midY - a.midY) / chord,
             dy: (b.midX - a.midX) / chord
         )
-        let t0 = CACurrentMediaTime()
         let flyTiming = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.4, 1)
 
-        let grid = 10
+        let grid = Self.grid
         let cellW = a.width / CGFloat(grid)
         let cellH = a.height / CGFloat(grid)
         let staggerSpan = total * 0.3
         let flight = total * 0.55
 
         // —— Shared stream: ONE gentle arc, same spirit as the travel
-        // streak. Every shard funnels onto it right after the shatter,
+        // streak. Every shard funnels onto it after spreading out,
         // rides it as a thin bundle (only a few points of lateral spread),
         // and fans back out to its landing cell at the far end. ——
         let aCenter = CGPoint(x: a.midX, y: a.midY)
         let bCenter = CGPoint(x: b.midX, y: b.midY)
-        let control = TeleportMath.travelControlPoint(
-            from: aCenter,
-            to: bCenter,
-            bulgeUnit: Double.random(in: 0...1),
-            sideUnit: Double.random(in: 0...1)
-        )
+        let control = CGPoint(x: controlPoint.x - viewport.minX, y: controlPoint.y - viewport.minY)
         func arcPoint(_ t: CGFloat) -> CGPoint {
             let u = 1 - t
             return CGPoint(
@@ -98,7 +141,7 @@ final class TileSwarmRenderer {
         for row in 0..<grid {
             for col in 0..<grid {
                 let tile = CALayer()
-                tile.bounds = CGRect(x: 0, y: 0, width: ceil(cellW) + 0.5, height: ceil(cellH) + 0.5)
+                tile.bounds = CGRect(x: 0, y: 0, width: cellW, height: cellH)
                 tile.contents = snapshot
                 tile.contentsRect = CGRect(
                     x: CGFloat(col) / CGFloat(grid),
@@ -122,16 +165,22 @@ final class TileSwarmRenderer {
                 tile.shadowOffset = .zero
                 root.addSublayer(tile)
 
-                // Funnel route: shatter cell → thin shared strand → landing
+                // Funnel route: scattered cell → thin shared strand → landing
                 // cell. `join` merges the shard onto the arc, `fan` peels it
                 // off at the far end; in between it hugs the strand with a
                 // tiny persistent lateral offset so the stream reads as a
                 // bundle, not a wire.
                 let dA = CGVector(dx: aPos.x - aCenter.x, dy: aPos.y - aCenter.y)
                 let dB = CGVector(dx: bPos.x - bCenter.x, dy: bPos.y - bCenter.y)
-                let lateral = CGFloat.random(in: -4...4)
-                var points: [CGPoint] = []
-                points.reserveCapacity(samples)
+                let motion = motions[row * grid + col]
+                let spread: CGFloat = 1.28
+                let shattered = CGPoint(x: aCenter.x + dA.dx * spread, y: aCenter.y + dA.dy * spread)
+                let delay = (Double(row + col) / Double(2 * grid - 2)) * staggerSpan
+                    + motion.stagger * total
+                let launch = Self.shatterDuration + delay
+                let motionDuration = launch + flight
+                var positions = [aPos, shattered]
+                var keyTimes: [NSNumber] = [0, NSNumber(value: Self.shatterDuration / motionDuration)]
                 for i in 0..<samples {
                     let t = CGFloat(i) / CGFloat(samples - 1)
                     let base = arcPoint(t)
@@ -139,36 +188,23 @@ final class TileSwarmRenderer {
                     let fan = smoothStep(divergeStart, 1, t)
                     let hold = 1 - join
                     let inStream = min(join, 1 - fan)
-                    points.append(CGPoint(
-                        x: base.x + dA.dx * hold + dB.dx * fan + normal.dx * lateral * inStream,
-                        y: base.y + dA.dy * hold + dB.dy * fan + normal.dy * lateral * inStream
+                    let spreadOffset = spread * hold
+                    positions.append(CGPoint(
+                        x: base.x + dA.dx * spreadOffset + dB.dx * fan + normal.dx * motion.lateral * inStream,
+                        y: base.y + dA.dy * spreadOffset + dB.dy * fan + normal.dy * motion.lateral * inStream
                     ))
+                    keyTimes.append(NSNumber(value: (launch + Double(t) * flight) / motionDuration))
                 }
-                let route = CGMutablePath()
-                route.move(to: points[0])
-                for i in 1..<(points.count - 1) {
-                    let mid = CGPoint(
-                        x: (points[i].x + points[i + 1].x) / 2,
-                        y: (points[i].y + points[i + 1].y) / 2
-                    )
-                    route.addQuadCurve(to: mid, control: points[i])
-                }
-                route.addLine(to: points[points.count - 1])
-
-                let delay = (Double(row + col) / Double(2 * grid - 2)) * staggerSpan
-                    + Double.random(in: 0...(total * 0.04))
-                let begin = t0 + delay
+                let begin = Self.streamStart + delay
 
                 let fly = CAKeyframeAnimation(keyPath: "position")
-                fly.path = route
-                fly.calculationMode = .paced
-                fly.beginTime = begin
-                fly.duration = flight
-                fly.timingFunction = flyTiming
+                fly.values = positions.map { NSValue(point: $0) }
+                fly.keyTimes = keyTimes
+                fly.beginTime = Self.shatterStart
+                fly.duration = motionDuration
                 fly.fillMode = .both
                 fly.isRemovedOnCompletion = false
                 tile.add(fly, forKey: "fly")
-                tile.position = bPos
 
                 // Pixel-small while riding the strand, so the stream stays
                 // thin; grows back while fanning out to land.
@@ -182,8 +218,7 @@ final class TileSwarmRenderer {
                 tile.add(shrink, forKey: "s")
 
                 let tumble = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-                let spin = CGFloat.random(in: -0.7...0.7)
-                tumble.values = [0, spin, spin * 0.4, 0]
+                tumble.values = [0, motion.spin, motion.spin * 0.4, 0]
                 tumble.keyTimes = [0, 0.35, 0.75, 1]
                 tumble.beginTime = begin
                 tumble.duration = flight
@@ -227,7 +262,7 @@ final class TileSwarmRenderer {
         let trailDraw = CABasicAnimation(keyPath: "strokeEnd")
         trailDraw.fromValue = 0
         trailDraw.toValue = 1
-        trailDraw.beginTime = t0
+        trailDraw.beginTime = Self.streamStart
         trailDraw.duration = flight
         trailDraw.timingFunction = flyTiming
         trailDraw.fillMode = .both
@@ -238,7 +273,7 @@ final class TileSwarmRenderer {
         let trailChase = CABasicAnimation(keyPath: "strokeStart")
         trailChase.fromValue = 0
         trailChase.toValue = 1
-        trailChase.beginTime = t0 + staggerSpan
+        trailChase.beginTime = Self.streamStart + staggerSpan
         trailChase.duration = flight
         trailChase.timingFunction = flyTiming
         trailChase.fillMode = .both
@@ -261,62 +296,22 @@ final class TileSwarmRenderer {
         let pulse = CAKeyframeAnimation(keyPath: "opacity")
         pulse.values = [0, 0.65, 0]
         pulse.keyTimes = [0, 0.4, 1]
-        pulse.beginTime = t0
+        pulse.beginTime = Self.shatterStart
         pulse.duration = total * 0.18
         pulse.fillMode = .both
         pulse.isRemovedOnCompletion = false
         flash.add(pulse, forKey: "o")
 
-        // Landing dust ring.
-        let ring = CAShapeLayer()
-        let ringW = b.width * 1.1
-        let ringH = ringW * 0.26
-        ring.bounds = CGRect(x: 0, y: 0, width: ringW, height: ringH)
-        ring.position = CGPoint(x: b.midX, y: b.minY + ringH * 0.3)
-        ring.path = CGPath(ellipseIn: ring.bounds.insetBy(dx: 1.5, dy: 1.5), transform: nil)
-        ring.fillColor = nil
-        ring.strokeColor = Self.trailTone.withAlphaComponent(0.55).cgColor
-        ring.lineWidth = 2.2
-        ring.opacity = 0
-        root.addSublayer(ring)
-
-        let ringGrow = CABasicAnimation(keyPath: "transform.scale")
-        ringGrow.fromValue = 0.25
-        ringGrow.toValue = 1.15
-        ringGrow.beginTime = t0 + total * 0.85
-        ringGrow.duration = 0.34
-        ringGrow.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        ringGrow.fillMode = .both
-        ringGrow.isRemovedOnCompletion = false
-        ring.add(ringGrow, forKey: "grow")
-
-        let ringOp = CAKeyframeAnimation(keyPath: "opacity")
-        ringOp.values = [0, 0.9, 0]
-        ringOp.keyTimes = [0, 0.25, 1]
-        ringOp.beginTime = t0 + total * 0.85
-        ringOp.duration = 0.34
-        ringOp.fillMode = .both
-        ringOp.isRemovedOnCompletion = false
-        ring.add(ringOp, forKey: "o")
-
         // Hand off to the live pet just before the last shards settle, then
         // fade the whole canvas so the two overlap instead of gapping.
-        let land = DispatchWorkItem { onLanded() }
-        landWork = land
-        DispatchQueue.main.asyncAfter(deadline: .now() + total * 0.95, execute: land)
-
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1
         fade.toValue = 0
-        fade.beginTime = t0 + total * 0.97
+        fade.beginTime = Self.streamStart + total * 0.97
         fade.duration = 0.22
         fade.fillMode = .both
         fade.isRemovedOnCompletion = false
         root.add(fade, forKey: "fadeOut")
-
-        let teardown = DispatchWorkItem { [weak self] in self?.close() }
-        teardownWork = teardown
-        DispatchQueue.main.asyncAfter(deadline: .now() + total + 0.35, execute: teardown)
     }
 
     /// Abort (drag-cancel, pet hidden). The pending onLanded does NOT fire.
@@ -329,8 +324,8 @@ final class TileSwarmRenderer {
     }
 
     private func close() {
-        window?.orderOut(nil)
-        window = nil
+        for window in windows { window.orderOut(nil) }
+        windows.removeAll()
     }
 
     private func makeWindow(frame: CGRect) -> NSWindow {
@@ -350,7 +345,6 @@ final class TileSwarmRenderer {
         let host = NSView(frame: CGRect(origin: .zero, size: frame.size))
         host.wantsLayer = true
         win.contentView = host
-        win.orderFrontRegardless()
         return win
     }
 }

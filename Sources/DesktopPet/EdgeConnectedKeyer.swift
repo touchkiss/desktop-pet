@@ -276,6 +276,7 @@ enum EdgeConnectedKeyer {
         let keyRed = sampledKey.r / keyIntensity
         let keyGreen = sampledKey.g / keyIntensity
         let keyBlue = sampledKey.b / keyIntensity
+        let keyHue = (keyBlue - keyRed) / max(0.001, keyGreen - min(keyRed, keyBlue))
 
         func enclosedColorDistance(at index: Int) -> Double {
             let offset = index * 4
@@ -286,11 +287,24 @@ enum EdgeConnectedKeyer {
             )
         }
 
-        for index in 0..<count where !isBG[index] {
-            if pixels[index * 4 + 3] == 0 ||
-                (score[index] >= enclosedMinScore && enclosedColorDistance(at: index) <= enclosedMaxColorDistance) {
-                markBackground(index)
-            }
+        func isEnclosedSeed(_ index: Int) -> Bool {
+            let offset = index * 4
+            if pixels[offset + 3] == 0 { return true }
+            guard score[index] >= enclosedMinScore else { return false }
+            if enclosedColorDistance(at: index) <= enclosedMaxColorDistance { return true }
+            guard rekeying, score[index] >= 0.68 else { return false }
+
+            // A pale screen can have substantially more neutral light without changing hue.
+            // Require strong green dominance before matching the hue of that color alone.
+            let red = Double(pixels[offset])
+            let green = Double(pixels[offset + 1])
+            let blue = Double(pixels[offset + 2])
+            let hue = (blue - red) / (green - min(red, blue))
+            return abs(hue - keyHue) <= 0.09
+        }
+
+        for index in 0..<count where !isBG[index] && isEnclosedSeed(index) {
+            markBackground(index)
         }
 
         // Mixed screen colors are weaker near the contour. Follow them outward only

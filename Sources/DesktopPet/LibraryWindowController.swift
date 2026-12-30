@@ -110,7 +110,7 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.reload(preservingSelection: true) }
+            Task { @MainActor in self?.refreshPlaybackRows() }
         }
     }
 
@@ -627,6 +627,15 @@ final class LibraryWindowController: NSWindowController, NSTableViewDataSource, 
                             row(manicScaleLabel, manicScaleSlider, manicScaleValueLabel)])
         addTab("启动", rows: [launchAtLoginToggle, minimizeAfterLaunchToggle, launchHint])
         return wrap
+    }
+
+    private func refreshPlaybackRows() {
+        let rows = table.rows(in: table.visibleRect)
+        guard rows.location != NSNotFound, rows.length > 0 else { return }
+        table.reloadData(
+            forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)),
+            columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns)
+        )
     }
 
     func reload(preservingSelection: Bool = false) {

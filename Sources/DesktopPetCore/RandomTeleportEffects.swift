@@ -26,8 +26,6 @@ public struct RandomTeleportEffects: Codable, Equatable, Sendable {
         if roll < 0.85 {
             let partner: TeleportEffectStyle
             switch vanish {
-            case .smear: partner = .blink
-            case .blink: partner = .smear
             case .pixel: partner = .scanline
             case .scanline: partner = .pixel
             default: partner = vanish

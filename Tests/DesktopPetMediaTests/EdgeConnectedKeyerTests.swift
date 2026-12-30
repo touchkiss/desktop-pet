@@ -73,6 +73,18 @@ final class EdgeConnectedKeyerTests: XCTestCase {
         XCTAssertGreaterThan(alpha[5], 0)
     }
 
+    func testRekeyFindsAnOpaqueHoleFilledWithPaleScreenGreen() throws {
+        let alpha = try keyMiddleRow(of: [
+            "FFFFFFFFF",
+            "FSAQQQAFM",
+            "FFFFFFFFF"
+        ], rekeying: true)
+
+        XCTAssertEqual(alpha[2...6], [0, 0, 0, 0, 0])
+        XCTAssertGreaterThan(alpha[1], 0)
+        XCTAssertEqual(alpha[7], 255)
+    }
+
     private func keyMiddleRow(of rows: [String], rekeying: Bool = false) throws -> [UInt8] {
         let colors: [Character: [UInt8]] = [
             "G": [0, 193, 7, 255],
@@ -83,6 +95,8 @@ final class EdgeConnectedKeyerTests: XCTestCase {
             "S": [65, 230, 96, 255],
             "W": [18, 118, 13, 255],
             "H": [87, 208, 82, 255],
+            "Q": [112, 255, 116, 255],
+            "A": [139, 247, 140, 255],
             "T": [0, 0, 0, 0],
             "P": [62, 42, 35, 128]
         ]
